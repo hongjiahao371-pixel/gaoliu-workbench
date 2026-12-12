@@ -1,0 +1,5 @@
+# 与 docker-compose.yml 一起使用，沿用原有的端口、容器名和数据目录。
+services:
+  gaoliu:
+    build: !reset null
+    image: ghcr.io/hongjiahao371-pixel/gaoliu-workbench:${GAOLIU_TAG:-latest}

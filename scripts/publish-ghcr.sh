@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# 仅供本仓库 main 工作流调用。登录信息仅在发布步骤内使用。
+set -euo pipefail
+stop() { echo "$1" >&2; exit 1; }
+[[ ${GITHUB_ACTIONS:-} == true && $GITHUB_REF == refs/heads/main ]] || stop "工作流来源、仓库状态或镜像版本不符合发布条件"
+[[ $GITHUB_REPOSITORY == hongjiahao371-pixel/gaoliu-workbench ]] || stop "工作流来源、仓库状态或镜像版本不符合发布条件"
+[[ $IMAGE == "ghcr.io/$GITHUB_REPOSITORY" && $GITHUB_SHA =~ ^[0-9a-f]{40}$ ]] || stop "工作流来源、仓库状态或镜像版本不符合发布条件"
+[[ $DOCKER_CONFIG == "$RUNNER_TEMP/gaoliu-registry" && -n $RUNNER_TEMP ]] || stop "工作流来源、仓库状态或镜像版本不符合发布条件"
+[[ $VERSION == "$(node scripts/image-version.cjs)" ]] || stop "工作流来源、仓库状态或镜像版本不符合发布条件"
+[[ $(docker image inspect "$CANDIDATE" -f '{{index .Config.Labels "org.opencontainers.image.revision"}}') == "$GITHUB_SHA" ]] || stop "工作流来源、仓库状态或镜像版本不符合发布条件"
+
+check_head() {
+  local current
+  current=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+  if [[ $GITHUB_SHA != "$current" ]]; then
+    echo "main 已更新，跳过旧提交的发布。"
+    exit 0
+  fi
+}
+check_head
+[[ $(gh api "repos/$GITHUB_REPOSITORY" --jq .private) == true ]] || stop "工作流来源、仓库状态或镜像版本不符合发布条件"
+umask 077
+mkdir -p "$DOCKER_CONFIG"
+trap 'rm -f "$DOCKER_CONFIG/config.json"' EXIT
+package_url="$GITHUB_API_URL/users/${GITHUB_REPOSITORY%/*}/packages/container/${GITHUB_REPOSITORY#*/}"
+check_package() {
+  local code
+  code=$(curl -sS --retry 2 --max-time 20 --output "$RUNNER_TEMP/package.json" -w '%{http_code}' \
+    -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "$package_url")
+  if [[ $code == 404 && $1 == before ]]; then return 0; fi
+  if [[ $code != 200 ]] || ! jq -e --arg repo "$GITHUB_REPOSITORY" \
+    '.visibility == "private" and .repository.full_name == $repo' "$RUNNER_TEMP/package.json" >/dev/null; then
+    echo "无法确认软件包为本仓库的私有镜像 (HTTP $code)。" >&2
+    return 1
+  fi
+}
+check_package before
+printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+publish_tag() {
+  local ref="$IMAGE:$1" got
+  docker tag "$CANDIDATE" "$ref"
+  docker push "$ref" | tee "$RUNNER_TEMP/gaoliu-push.log"
+  got=$(awk '/digest: sha256:/{print $3}' "$RUNNER_TEMP/gaoliu-push.log")
+  [[ $got =~ ^sha256:[0-9a-f]{64}$ && $got == "${digest:-$got}" ]] || stop "镜像标签的摘要缺失或不一致，停止发布"
+  digest=$got
+}
+commit_tag="sha-${GITHUB_SHA:0:12}"
+publish_tag "$commit_tag"
+for n in {1..6}; do
+  if check_package after; then break; fi
+  if [[ $n == 6 ]]; then exit 1; fi
+  sleep 5
+done
+echo "已确认软件包为私有，并与 $GITHUB_REPOSITORY 关联。"
+check_head
+publish_tag "$VERSION"
+publish_tag latest
+echo "GHCR_DIGEST=$digest"
+printf '### 稿流工作台 %s\n\n`%s` · linux/amd64 · private\n\n`%s` · `%s` · `latest`\n\n`%s@%s`\n' \
+  "$VERSION" "$IMAGE" "$VERSION" "$commit_tag" "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"

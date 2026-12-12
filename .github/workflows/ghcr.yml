@@ -1,0 +1,55 @@
+name: 发布稿流私有镜像
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: gaoliu-ghcr-main
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event.repository.private && github.repository == 'hongjiahao371-pixel/gaoliu-workbench'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      IMAGE: ghcr.io/hongjiahao371-pixel/gaoliu-workbench
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: 核对前后端版本
+        run: |
+          version=$(node scripts/image-version.cjs)
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "CANDIDATE=gaoliu-ci:$GITHUB_SHA" >> "$GITHUB_ENV"
+
+      - name: 构建 NAS 镜像
+        run: |
+          docker buildx build --platform linux/amd64 --pull --load --provenance=false \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --tag "$CANDIDATE" .
+
+      - name: 在隔离的镜像中运行 Node 测试
+        run: |
+          docker run --rm --network none --entrypoint sh \
+            --mount "type=bind,source=$PWD/tests,target=/app/tests,readonly" \
+            "$CANDIDATE" tests/run.sh --node-only
+
+      - name: 在空数据容器中验证登录、远程桌面和模拟存稿
+        run: ./tests/docker-smoke.sh "$CANDIDATE"
+
+      - name: 发布私有镜像并核对摘要
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DOCKER_CONFIG: ${{ runner.temp }}/gaoliu-registry
+        run: bash scripts/publish-ghcr.sh
