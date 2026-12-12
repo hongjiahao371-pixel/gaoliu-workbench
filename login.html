@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>稿流工作台 · 登录</title>
+<script>
+  try {
+    const theme=localStorage.getItem('gaoliu_ui_theme');
+    if(theme==='dark'||(!theme&&matchMedia('(prefers-color-scheme:dark)').matches))document.documentElement.dataset.theme='dark';
+  } catch (_) {}
+</script>
+<style>
+:root{
+  --bg:#f3f7f5;--card:#fff;--ink:#13231c;--text:#2c4037;--sub:#62736b;--edge:#d9e4de;--green:#0b7956;--error:#ab302c;
+  --mint:#e2f3ea;--mist:#eff9f3;--brand:#0a4936;--halo:#e2f1e9;--sun:#f4bd74;--arc:#fff;
+  --shadow:0 28px 65px -24px rgba(17,72,53,.16),0 3px 15px rgba(15,64,46,.04);
+}
+:root[data-theme=dark]{
+  color-scheme:dark;
+  --bg:#0d1512;--card:#17201d;--ink:#f3f9f6;--text:#e2ede7;--sub:#a1b7ac;--edge:#34483e;--green:#63d5ad;--error:#ff9189;
+  --mint:#163b2f;--mist:#1c3028;--brand:#d3f4e5;--halo:#10251c;--sun:#dfa663;--arc:#568c77;
+  --shadow:0 22px 64px rgba(0,0,0,.25);
+}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;padding:32px 24px;min-height:100vh;min-height:100dvh;display:grid;place-items:center;
+  color:var(--text);font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  background:radial-gradient(ellipse at 10% 10%,var(--halo),transparent 56%),var(--bg);-webkit-font-smoothing:antialiased}
+main{display:grid;grid-template-columns:43% minmax(0,1fr);width:min(100%,884px);border-radius:22px;overflow:hidden;
+  border:1px solid var(--edge);background:var(--card);box-shadow:var(--shadow)}
+header{display:flex;flex-direction:column;overflow:hidden;isolation:isolate;position:relative;background:linear-gradient(150deg,var(--mist),var(--mint) 76%)}
+.brand{display:flex;align-items:center;gap:12px;padding:42px 0 0 clamp(22px,4vw,42px)}
+.mark{display:grid;place-items:center;background:linear-gradient(135deg,#128d65,#075d41);border-radius:13px;
+  color:white;width:46px;height:46px;font-size:21px;font-weight:800;box-shadow:0 5px 16px rgba(0,101,67,.19),inset 0 1px 0 #ffffff38}
+.brand b,.brand small{display:block}
+.brand b{color:var(--brand);font-size:19px;line-height:1.35;letter-spacing:.03em}
+.brand small{font-size:12px;color:var(--sub);margin-top:2px;letter-spacing:.04em}
+.art{width:100%;margin:auto 0;display:block}
+header:before{content:"";position:absolute;width:88%;aspect-ratio:1/1;z-index:-1;right:40%;bottom:-40%;
+  border:1px solid var(--arc);border-radius:50%;box-shadow:0 0 0 36px var(--mint),0 0 0 37px var(--arc);opacity:.68}
+section{width:100%;min-height:490px;padding:40px clamp(30px,6vw,64px);align-self:center;display:flex;flex-direction:column;justify-content:center}
+h1{font-size:25px;line-height:1.4;margin:0;color:var(--ink);letter-spacing:-.02em}
+p{font-size:13px;color:var(--sub);line-height:1.7;margin:7px 0 0}
+form{margin-top:24px}
+.fields{display:grid;gap:17px}
+.setup .fields{gap:13px}
+.pair{display:grid;gap:12px;grid-template-columns:repeat(2,minmax(0,1fr))}
+.field>label{font-size:13px;font-weight:600;display:block;margin-bottom:6px}
+.field small{font-weight:400;color:var(--sub);font-size:12px;margin-left:6px}
+input,button{font:inherit;color:inherit}
+input::placeholder{color:var(--sub);font-size:13px;opacity:.87}
+input:not([type=checkbox]){display:block;width:100%;min-width:0;height:44px;padding:0 13px;border-radius:9px;border:1px solid var(--edge);background:var(--card);outline:none}
+input:not([type=checkbox]):focus{border-color:var(--green);box-shadow:0 0 0 3px rgba(18,150,107,.13)}
+input[aria-invalid=true]:not([type=checkbox]){border-color:var(--error)}
+input[type=checkbox]{margin:0;accent-color:var(--green);width:15px;height:15px}
+button{display:inline-flex;align-items:center;justify-content:center;background:none;padding:0;border:0;cursor:pointer}
+button:focus-visible{outline:2px solid var(--green);outline-offset:2px}
+.secret{position:relative}
+.secret input:not([type=checkbox]){padding-right:45px}
+.reveal{position:absolute;right:3px;top:3px;width:38px;height:38px;color:var(--sub);border-radius:7px}
+.reveal svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round}
+.reveal[aria-pressed=false] .slash{display:none}
+.reveal:hover{background:var(--mint);color:var(--green)}
+.options{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:9px;margin:18px 0 0;color:var(--sub);font-size:13px}
+.options label{display:inline-flex;align-items:center;gap:7px;cursor:pointer}
+#forgot{color:var(--green);font-weight:500;min-height:24px}
+#forgot:hover{text-decoration:underline}
+#recovery{background:var(--mist);padding:10px 12px;border-radius:8px;margin-top:10px;font-size:12px;color:var(--text)}
+#authError{color:var(--error);overflow-wrap:anywhere;margin:12px 0 0}
+#authError:empty{display:none}
+.primary{width:100%;color:white;background:linear-gradient(130deg,#0e8761,#0b714f);box-shadow:0 3px 9px rgba(13,122,88,.14);
+  font-weight:600;font-size:14px;margin-top:20px;min-height:45px;border-radius:9px;gap:9px}
+.primary:hover{filter:brightness(1.05)}
+.primary:disabled{opacity:.65;cursor:wait}
+@media(max-width:740px){
+  body{padding:18px 14px}
+  main{display:block;max-width:470px;border-radius:18px}
+  .brand{padding:22px 26px}
+  .brand b{font-size:17px}.mark{width:40px;height:40px;border-radius:10px;font-size:18px}
+  .art{display:none}
+  section{padding:26px 26px 32px;min-height:0}
+  form{margin-top:18px}.fields{gap:16px}
+  h1{font-size:22px}
+  input:not([type=checkbox]){font-size:16px}
+}
+@media(max-width:410px){
+  body{padding:12px}
+  section{padding:22px 19px 25px}.brand{padding:18px 19px}
+  .setup .fields{gap:11px}.pair{grid-template-columns:1fr;gap:11px}
+}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="brand"><span class="mark" aria-hidden="true">稿</span><div><b>稿流工作台</b><small>多平台自媒体分发</small></div></div>
+    <svg class="art" viewBox="0 0 390 397" fill="none" aria-hidden="true">
+      <defs>
+        <linearGradient id="leaf" x1="80" y1="95" x2="260" y2="306" gradientUnits="userSpaceOnUse">
+          <stop stop-color="#37B587"/><stop offset="1" stop-color="#0A694C"/>
+        </linearGradient>
+        <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#DDF2EB"/><stop offset="1" stop-color="#EFF9F2"/></linearGradient>
+        <linearGradient id="pen"><stop stop-color="#284338"/><stop offset="1" stop-color="#0C2A21"/></linearGradient>
+        <clipPath id="banner"><rect x="118" y="111" width="143" height="74" rx="5"/></clipPath>
+      </defs>
+      <circle cx="208" cy="183" r="156" stroke="var(--arc)"/>
+      <circle cx="208" cy="183" r="129" stroke="var(--arc)" stroke-dasharray="3 8"/>
+      <circle cx="130" cy="48" r="4" fill="#61B79A"/>
+      <path d="M294 45v24m-12-12h24M44 193v14m-7-7h14" stroke="#43A685" stroke-width="2.5" stroke-linecap="round"/>
+      <g transform="rotate(-14 183 201)">
+        <rect x="78" y="84" width="190" height="228" rx="13" fill="url(#leaf)"/>
+        <rect x="89" y="99" width="167" height="201" rx="6" stroke="#fff" stroke-opacity=".36"/>
+      </g>
+      <g transform="rotate(6 191 190)">
+        <rect x="99" y="73" width="188" height="236" rx="13" fill="#074227" opacity=".09"/>
+        <rect x="95" y="67" width="188" height="235" rx="13" fill="#fff" stroke="#D7E9DF"/>
+        <path d="M119 90h54" stroke="#408369" stroke-width="6" stroke-linecap="round"/>
+        <g fill="#9EB9AD"><circle cx="245" cy="90" r="2"/><circle cx="252" cy="90" r="2"/><circle cx="259" cy="90" r="2"/></g>
+        <g clip-path="url(#banner)">
+          <path fill="url(#sky)" d="M118 111h143v74H118z"/>
+          <circle cx="222" cy="133" r="12" fill="var(--sun)"/>
+          <path d="M108 169q13-4 30-19t35 2l35 27 53-27v40H108Z" fill="#99CDB7"/>
+          <path d="M108 185q39-10 91-32t70 13v24H108Z" fill="#62B496"/>
+          <path d="M108 162q41-13 72 4t49 19H108Z" fill="#188364"/>
+          <path d="M208 186q42-20 56-15v17Z" fill="#338F71"/>
+        </g>
+        <path d="M120 209h97" stroke="#1E5541" stroke-width="7" stroke-linecap="round"/>
+        <path d="M120 230h136m-136 14h121m-121 14h131m-131 14h77" stroke="#CFDFD7" stroke-width="5" stroke-linecap="round"/>
+      </g>
+      <g transform="rotate(37 280 248)">
+        <rect x="270" y="164" width="22" height="143" rx="6" fill="url(#pen)"/>
+        <path d="M270 184h22m-22 112h22" stroke="#FAD593" stroke-width="4"/>
+        <path d="M293 181q8 1 8 8v32" stroke="#D2AC60" stroke-width="4" stroke-linecap="round"/>
+        <path d="M272 304v14l9 20 9-20v-14Z" fill="#F8CB78"/>
+        <path d="M281 338v-20" stroke="#735122" stroke-width="1.5"/><circle cx="281" cy="317" r="2.5" fill="#735122"/>
+      </g>
+      <path d="M114 329q56-24 37-8t9 9q29-9 52-9" stroke="#207E61" stroke-width="2.5" stroke-linecap="round"/>
+    </svg>
+  </header>
+  <section>
+    <h1 id="heading">正在连接工作台…</h1>
+    <p id="intro" aria-live="polite"></p>
+    <noscript>请启用 JavaScript 后刷新页面。</noscript>
+    <form id="authForm" method="post" action="/api/auth/login" hidden novalidate>
+      <div class="fields">
+        <div class="field setup-only">
+          <label for="setupKey">一次性初始化码</label>
+          <div class="secret">
+            <input id="setupKey" type="password" autocomplete="off" placeholder="输入管理员提供的初始化码" spellcheck="false" autocapitalize="none">
+          </div>
+        </div>
+        <div class="pair" id="nameRow">
+          <div class="field">
+            <label for="username">用户名</label>
+            <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" placeholder="输入用户名">
+          </div>
+          <div class="field setup-only">
+            <label for="nickname">昵称<small>选填</small></label>
+            <input id="nickname" autocomplete="nickname" maxlength="48" placeholder="工作台显示名称">
+          </div>
+        </div>
+        <div class="field">
+          <label for="password">密码<small class="setup-only">12 至 128 个字符</small></label>
+          <div class="secret">
+            <input id="password" name="password" type="password" autocomplete="current-password" maxlength="256" placeholder="输入密码">
+          </div>
+        </div>
+        <div class="field setup-only">
+          <label for="confirmPassword">确认密码</label>
+          <div class="secret">
+            <input id="confirmPassword" type="password" autocomplete="new-password" maxlength="256" placeholder="再次输入密码">
+          </div>
+        </div>
+      </div>
+      <div class="options">
+        <label title="不勾选时，本次登录最长保留 12 小时"><input id="remember" type="checkbox">记住此设备 30 天</label>
+        <button type="button" id="forgot" aria-controls="recovery" aria-expanded="false">忘记密码？</button>
+      </div>
+      <p id="recovery" hidden>请联系 NAS 管理员重置工作台登录凭据。无需更改各内容平台的密码。</p>
+      <p id="authError" role="alert"></p>
+      <button type="submit" class="primary" id="authSubmit">登录</button>
+    </form>
+    <button type="button" class="primary" hidden id="retry">重新连接</button>
+  </section>
+</main>
+<script>
+(() => {
+  'use strict';
+  const el = id => document.getElementById(id);
+  const form = el('authForm'), submit = el('authSubmit'), error = el('authError');
+  let setup = false;
+  function reveal(input) {
+    const button = document.createElement('button');
+    const target = input.id === 'setupKey' ? '初始化码' : '密码';
+    button.type = 'button';
+    button.className = 'reveal';
+    button.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12q10-16 20 0Q12 28 2 12Z"/><circle cx="12" cy="12" r="3.2"/><path class="slash" d="m4 4 16 16"/></svg>';
+    function update() {
+      button.setAttribute('aria-label', (input.type === 'password' ? '显示' : '隐藏') + target);
+      button.setAttribute('aria-pressed', String(input.type === 'text'));
+    }
+    button.onclick = () => {
+      input.type = input.type === 'password' ? 'text' : 'password';
+      update();
+    };
+    update();
+    input.parentElement.append(button);
+  }
+  document.querySelectorAll('.secret input').forEach(reveal);
+  el('forgot').onclick = () => {
+    const box = el('recovery');
+    box.hidden = !box.hidden;
+    el('forgot').setAttribute('aria-expanded', String(!box.hidden));
+  };
+  async function init(){
+    el('retry').hidden = true;
+    try {
+      const response = await fetch('/api/auth/state', {cache:'no-store'});
+      const state = await response.json();
+      if (!response.ok || !state.ok || typeof state.initialized !== 'boolean') throw new Error();
+      if (state.authenticated) { location.replace('/'); return; }
+      setup = !state.initialized;
+      el('heading').textContent = setup ? '创建管理员账号' : '登录工作台';
+      document.title = '稿流工作台 · ' + el('heading').textContent;
+      el('intro').textContent = setup ? '请使用初始化码，为工作台设置独立密码。' : '使用工作台账号继续编辑稿件、管理平台草稿。';
+      form.classList.toggle('setup',setup);
+      form.action = setup ? '/api/auth/setup' : '/api/auth/login';
+      document.querySelectorAll('.setup-only').forEach(node => node.hidden = !setup);
+      el('nameRow').classList.toggle('pair',setup);
+      el('password').autocomplete = setup ? 'new-password' : 'current-password';
+      el('username').placeholder = setup ? '字母或数字开头' : '输入用户名';
+      el('forgot').hidden = setup;
+      submit.textContent = setup ? '创建并进入工作台' : '登录';
+      form.hidden = false;
+      if (matchMedia('(pointer:fine)').matches) el(setup ? 'setupKey' : 'username').focus();
+    } catch (_) {
+      el('heading').textContent = '暂时无法连接';
+      el('intro').textContent = '请检查工作台服务和网络连接后再试。';
+      el('retry').hidden = false;
+    }
+  }
+  el('retry').onclick = init;
+  function warn(id, message) {
+    error.textContent = message;
+    el(id).setAttribute('aria-invalid', 'true');
+    el(id).focus();
+  }
+  form.oninput = e => { error.textContent = ''; e.target.removeAttribute('aria-invalid'); };
+  form.onsubmit = async e => {
+    e.preventDefault();
+    if (submit.disabled) return;
+    const username = el('username').value.trim(), password = el('password').value;
+    if (setup && !el('setupKey').value.trim()) return warn('setupKey','请输入一次性初始化码');
+    if (!username) return warn('username','请输入用户名');
+    if (setup && !/^[A-Za-z0-9][A-Za-z0-9._-]{2,31}$/.test(username))
+      return warn('username','用户名需为 3 至 32 位，以英文字母或数字开头，可包含点、下划线和短横线');
+    if (!password) return warn('password','请输入密码');
+    if (setup && Array.from(el('nickname').value.trim()).length > 24) return warn('nickname','昵称最多 24 个字符');
+    if (setup && (!password.trim() || Array.from(password).length < 12 || Array.from(password).length > 128))
+      return warn('password','密码需为 12 至 128 个字符，不能全为空格');
+    if (setup && el('confirmPassword').value !== password) return warn('confirmPassword','两次输入的密码不一致');
+    const body = { username, password, remember:el('remember').checked };
+    if (setup) Object.assign(body, {setupKey:el('setupKey').value.trim(), nickname:el('nickname').value.trim()});
+    const label = submit.textContent;
+    submit.disabled = true;
+    submit.textContent = setup ? '正在创建…' : '正在登录…';
+    error.textContent = '';
+    try {
+      const response = await fetch(form.action,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+      const result = await response.json();
+      if (response.ok && result.ok) {
+        form.reset();
+        location.replace('/');
+        return;
+      }
+      error.textContent = result.error || '请核对后重试';
+    } catch (_) {
+      error.textContent = '未收到工作台回应，请检查网络后刷新页面。';
+    }
+    submit.disabled = false;
+    submit.textContent = label;
+  };
+  init();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,142 @@
+"""Offline protection for existing drafts. Requires Playwright and Chrome."""
+import json
+from pathlib import Path
+import subprocess
+from playwright.sync_api import sync_playwright
+
+src = Path(__file__).resolve().parents[1]
+article = dict(platform="toutiao", delivery="draft", title="我的文章", body="新内容", bodyHtml="<p>新内容</p>", rich=True)
+markdown = dict(platform="juejin", delivery="draft", title="我的文章", body="新内容", markdown=True)
+post = dict(platform="weibo", delivery="draft", title="", body="新内容")
+rule = dict(editorTitle=["#title"], editorBody=["#editor"])
+
+def expressions(task, selectors=rule):
+    return json.loads(subprocess.check_output(['node','-e',"""
+        const {task,rule}=JSON.parse(require('fs').readFileSync(0,'utf8'));
+        const P=require('./platform'), G=require('./draft_guard');
+        const r=rule || P.pBy(task.platform);
+        console.log(JSON.stringify([G.guardExpr(task,r),P.fillExpr(task,r),P.readbackExpr(task,r)]));
+    """], cwd=src, input=json.dumps(dict(task=task,rule=selectors)), text=True))
+
+def run():
+    guard, fill, readback = expressions(article)
+    md_guard, md_fill, _ = expressions(markdown)
+    assert '我的文章' not in guard and '新内容' not in guard
+    assert 'function checkEmpty' not in readback
+    _, legacy_fill, _ = expressions({**article, 'delivery':'fill'})
+    assert 'function checkEmpty' not in legacy_fill
+    count = 0
+    title = '<input id="title" placeholder="请输入标题">'
+    def editor(text=''):
+        return '<div id="editor" contenteditable="true">'+text+'</div>'
+    with sync_playwright() as pw:
+        browser=pw.chromium.launch(channel="chrome", headless=True)
+        page=browser.new_page()
+        page.route('**/*', lambda r:r.abort())
+        def check(html, empty, expr=guard, before=''):
+            nonlocal count
+            page.set_content('<meta charset="utf-8"><style>div,textarea {min-height:25px}</style>'+html)
+            if before:
+                page.evaluate('() => {'+before+'}')
+            page.evaluate("""() => {
+                window.changes = 0;
+                window.events = [];
+                new MutationObserver(()=>window.changes++).observe(document.body, {attributes:true,childList:true,subtree:true,characterData:true});
+                for (const type of ['focus','input','change','paste','click']) {
+                    document.body['on'+type]=()=>window.events.push(type);
+                }
+            }""")
+            content=page.content()
+            result=page.evaluate(expr)
+            assert result['empty']==empty, (html,result)
+            assert empty or result.get('reason'), result
+            assert '我的文章' not in result.get('reason',''), result
+            assert page.content()==content and page.evaluate('!changes && !events.length')
+            count+=1
+
+        # Through the same selectors as writing, including ProseMirror and an iframe.
+        check(title+editor('<p><br></p>'),True)
+        check(title+editor('<p>&nbsp;\u200b\ufeff<br class=ProseMirror-trailingBreak></p>'),True)
+        check(title+editor('<p><img class="ProseMirror-separator" alt=""><br></p>'),True)
+        check(title+editor('<p class="is-editor-empty" data-placeholder="请输入正文"><br></p>'), True)
+        check(title+editor('<p><span class="syl-placeholder ProseMirror-widget" contenteditable="false">请输入正文</span><br></p>'),True)
+        check(title+editor('<div data-contents=true><div data-block=true><span><br></span></div></div>'),True)
+        check('<div contenteditable="true" id="title"><p><br></p></div>'+editor(),True)
+        check('<input id="title" value="我的文章">'+editor(),False)
+        check('<div contenteditable="true" id="title"><p>我的文章</p></div>'+editor(),False)
+        check('<input id="title" disabled>'+editor(),False)
+        check('<textarea id="title" readonly></textarea>'+editor(),False)
+        check('<input id="title" hidden>'+editor(),False)
+        check(title,False)
+        check(editor(),False)
+        check(title+title+editor(),False)
+        check(title+editor()+editor('另一份稿'),False)
+        assert not page.evaluate(fill)['bodyWritten']
+        assert page.locator('#editor').last.inner_text()=='另一份稿'
+        check(title+'<div class="ProseMirror" contenteditable=true></div><div contenteditable=true>无关输入区</div>',
+              True,expressions(article,None)[0])
+        check(title+'<div id="editor" aria-readonly=true contenteditable="true"></div>',False)
+        check(title+'<div id="editor" aria-busy=true contenteditable="true"></div>',False)
+        check(title+editor('<p>请输入正文</p>'),False)
+        check(title+editor('<span class="syl-placeholder ProseMirror-widget">输入标题</span>'),False)
+        check(title+editor('<div hidden>原稿</div>'),False)
+        check(title+editor('<span style="display:none">旧内容</span>'),False)
+        for markup in ['<img>', '<img class="ProseMirror-separator" src="data:,">', '<img data-src="original">',
+                       '<iframe></iframe>', '<video></video>', '<audio></audio>', '<svg></svg>',
+                       '<canvas></canvas>', '<div class="card" contenteditable="false"></div>',
+                       '<span style="background-image:url(data:,)"></span>', '<hr>', '<table></table>']:
+            check(title+editor(markup),False)
+        check(title+'<textarea id="editor"></textarea>',False)
+        check(title+'<textarea id="editor"></textarea>',True,md_guard)
+        check(title+'<textarea id="editor">已有内容</textarea>',False,md_guard)
+        check('<textarea id="editor" placeholder="新鲜事"></textarea>',True,expressions(post)[0])
+        check(title+'<iframe id="editor" srcdoc="<body contenteditable=true><p><br></p>"></iframe>',True)
+        check(title+'<iframe id="editor" srcdoc="<body contenteditable=true>原稿"></iframe>',False)
+        check(title+'<iframe sandbox id="editor" srcdoc="<body contenteditable=true></iframe>"></iframe>',False)
+        mirror=title+'<div class="CodeMirror"><textarea hidden id="editor"></textarea></div>'
+        for source,empty in [('return ""',True),('return "旧草稿"',False),('return null',False),('throw Error("读取失败")',False)]:
+            check(mirror,empty,md_guard,'document.querySelector(".CodeMirror").CodeMirror={setValue(){},getValue(){'+source+'}}')
+        for key, body in [
+            ('wechat','<div id="ueditor_0"><div class="ProseMirror" contenteditable=true><p><br></p></div></div>'),
+            ('zhihu','<div class="public-DraftEditor-content" contenteditable=true><div data-block=true><br></div></div>'),
+            ('toutiao','<div class="ProseMirror" contenteditable=true><p><span contenteditable=false class="syl-placeholder ProseMirror-widget">请输入正文</span><br></p></div>'),
+            ('baijiahao','<iframe id="ueditor_0" srcdoc="<body contenteditable=true><br>"></iframe>'),
+            ('yidian','<div class="medium-editor-element" contenteditable=true><p><br></p></div>'),
+            ('xiaoheihe','<div class="article__edit-content--inner"><div class="ProseMirror" contenteditable=true></div></div>'),
+            ('smzdm',editor())
+        ]:
+            check(title+body,True,expressions({**article,'platform':key},None)[0])
+
+        # First check is not a reservation. Delayed restores after focus and during native-paste fallback must be protected.
+        for delay in (0,180):
+            check(title+editor(),True)
+            page.evaluate("""delay => {
+                const el=document.getElementById("editor");
+                el.addEventListener('focus',()=>setTimeout(()=>el.textContent='自动恢复的旧稿',delay),{once:true});
+            }""", delay)
+            r=page.evaluate(fill)
+            assert not r['bodyWritten'] and page.locator('#editor').inner_text()=='自动恢复的旧稿',r
+            assert not page.input_value('#title')
+        check(title+editor(),True)
+        page.evaluate("""() => {
+            document.querySelector('#editor').onpaste=ev=>{
+                ev.preventDefault();
+                document.querySelector('#title').value='正在输入的标题';
+                ev.target.innerHTML=ev.clipboardData.getData('text/html');
+            };
+        }""")
+        assert not page.evaluate(fill)['titleWritten'] and page.input_value('#title')=='正在输入的标题'
+        check(title+editor(),True)
+        assert page.evaluate(fill)['bodyWritten']
+        assert page.evaluate(readback)['verified']
+        assert not page.evaluate(guard)['empty']
+        assert not page.evaluate(fill)['bodyWritten']
+        assert page.locator('#editor').inner_text()=='新内容'
+        assert page.evaluate(legacy_fill)['bodyWritten']
+        check(title+'<textarea id="editor">旧稿</textarea>',False,md_guard)
+        assert not page.evaluate(md_fill)['bodyWritten'] and page.input_value('#editor')=='旧稿'
+        print('PASS',count,'offline draft guards including delayed editor restores, readback and legacy filling')
+        browser.close()
+
+if __name__=='__main__':
+    run()

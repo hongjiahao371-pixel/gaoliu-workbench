@@ -1,0 +1,850 @@
+'use strict';
+/* 稿流 · 平台定义与页面注入脚本
+   一份定义，前后端共用：前端用于成稿适配与三栏工作台展示，后端用于浏览端识别与填表。
+   editorTitle / editorBody / coverInput 是「候选选择器」，可在工作台里点选校准后覆盖，
+   校准结果落在 data/rules.json，平台改版不用改代码。
+*/
+const PLATFORMS = [
+  {
+    key: 'wechat', name: '微信公众号', icon: '微', color: '#07c160',
+    kind: 'article', badge: '文章', capabilityHint: '',
+    url: 'https://mp.weixin.qq.com/', hosts: ['mp.weixin.qq.com'],
+    format: 'rich', noLink: false, titleLimit: 64, topics: 'none', maxChars: 0,
+    editorTitle: ['.title-editor__input .ProseMirror[contenteditable="true"]', '.title-editor__input .ProseMirror', '#title', 'textarea[placeholder*="标题"]', 'input[placeholder*="标题"]', '[contenteditable="true"][data-placeholder*="标题"]'],
+    editorBody: ['#ueditor_0 .ProseMirror[contenteditable="true"]', '.mock-iframe .ProseMirror[contenteditable="true"]', '#ueditor_0', '.edui-body-container', '[contenteditable="true"]', '.ql-editor'],
+    coverInput: ['.weui-desktop-dialog input[type="file"][accept*="image"]', '.img_pick_panel input[type="file"][accept*="image"]', '.js_cover_upload input[type="file"]', '#js_cover_area input[type="file"]', '.appmsg_cover input[type="file"]'],
+    accountName: ['.weui-desktop-account__nickname', '.account_nickname', '[class*="nickname"]'],
+    works: ['[class*="appmsg"]', '[class*="article-item"]', '.weui-desktop-card']
+  },
+  {
+    key: 'zhihu', name: '知乎专栏', icon: '知', color: '#0066ff',
+    kind: 'article', badge: '文章', capabilityHint: '',
+    url: 'https://zhuanlan.zhihu.com/write', hosts: ['zhuanlan.zhihu.com', 'zhihu.com'],
+    format: 'rich', noLink: true, titleLimit: 100, topics: 'label', maxChars: 0,
+    editorTitle: ['textarea[placeholder*="标题"]', 'input[placeholder*="标题"]', '[contenteditable="true"][data-placeholder*="标题"]'],
+    editorBody: ['.public-DraftEditor-content', '.ProseMirror', '.ql-editor', '[contenteditable="true"]'],
+    coverInput: ['input.UploadPicture-input[type="file"]', '.UploadPicture-wrapper input[type="file"]', '.UploadPicture-input'],
+    accountName: ['.AuthorInfo-name', '[class*="AuthorInfo-name"]', '.AppHeader-profileAvatar'],
+    works: ['.ContentItem', '[class*="ArticleItem"]']
+  },
+  {
+    key: 'toutiao', name: '今日头条', icon: '头', color: '#f04142',
+    kind: 'article', badge: '文章', capabilityHint: '',
+    url: 'https://mp.toutiao.com/profile_v4/graphic/publish', hosts: ['mp.toutiao.com', 'toutiao.com'],
+    format: 'rich', noLink: true, titleLimit: 30, topics: 'label', maxChars: 0,
+    editorTitle: ['input[placeholder*="标题"]', 'textarea[placeholder*="标题"]', '[contenteditable="true"]'],
+    editorBody: ['.ProseMirror', '.ql-editor', '[contenteditable="true"]'],
+    coverInput: ['.btn-upload-handle input[type="file"][accept*="image"]', '.upload-handler-drag input[type="file"][accept*="image"]', '.article-cover input[type="file"][accept*="image"]', 'input[type="file"][accept*="image"]'],
+    accountName: ['[class*="user-name"]', '[class*="account-name"]', '.auth-avator-name'],
+    works: ['[class*="article-item"]', '[class*="list-item"]']
+  },
+  {
+    key: 'baijiahao', name: '百家号', icon: '百', color: '#3b45d6',
+    kind: 'article', badge: '文章', capabilityHint: '',
+    url: 'https://baijiahao.baidu.com/builder/rc/edit?type=news', hosts: ['baijiahao.baidu.com'],
+    format: 'rich', noLink: true, titleLimit: 64, topics: 'label', maxChars: 0,
+    editorTitle: ['.input-box [contenteditable="true"]', '[class*="FeEditorApp"][contenteditable="true"]', 'input[placeholder*="标题"]', 'textarea[placeholder*="标题"]'],
+    editorBody: ['#ueditor_0', '.ql-editor', '[contenteditable="true"]'],
+    coverInput: ['.cheetah-modal .cheetah-upload input[type="file"][accept*="image"]', '.cheetah-upload input[type="file"][accept*="image"]', 'input[type="file"][accept*="image"]'],
+    accountName: ['[class*="user-name"]', '.mp-header-name'],
+    works: ['[class*="article-item"]']
+  },
+  {
+    key: 'xiaohongshu', name: '小红书', icon: '红', color: '#ff2442',
+    kind: 'dynamic', badge: '图文', capabilityHint: '纯文本限制',
+    url: 'https://creator.xiaohongshu.com/publish/publish', hosts: ['creator.xiaohongshu.com', 'xiaohongshu.com'],
+    format: 'plain', noLink: true, titleLimit: 20, topics: 'hash', maxChars: 1000, shortTitle: true, shortLines: true,
+    editorTitle: ['input[placeholder*="标题"]', '[placeholder*="标题"]', '[contenteditable="true"]'],
+    editorBody: ['[contenteditable="true"]', '.ql-editor', 'textarea'],
+    coverInput: ['input[type="file"][accept*="image"]', '.upload-input'],
+    accountName: ['[class*="user-name"]', '[class*="nickname"]', '.name-box'],
+    works: ['[class*="note-item"]', '[class*="content-item"]']
+  },
+  {
+    key: 'weibo', name: '微博动态', icon: '博', color: '#e6162d',
+    kind: 'dynamic', badge: '动态', capabilityHint: '纯文本限制',
+    url: 'https://weibo.com/', hosts: ['weibo.com'],
+    format: 'plain', noLink: true, titleLimit: 30, topics: 'hash', maxChars: 2000, shortTitle: true,
+    editorTitle: ['textarea[placeholder*="标题"]'],
+    editorBody: ['textarea[node-type="textEl"]', 'textarea[placeholder*="新鲜事"]', '[contenteditable="true"]', 'textarea'],
+    coverInput: ['input[type="file"][accept*="image"]'],
+    accountName: ['[class*="user-name"]', '[class*="ProfileHeader_name"]', '.gn_name'],
+    works: ['[class*="card-wrap"]', '[class*="Feed_body"]']
+  },
+  {
+    key: 'bili_dynamic', name: 'B站动态', icon: '动', color: '#fb7299',
+    kind: 'dynamic', badge: '动态', capabilityHint: '短动态',
+    url: 'https://t.bilibili.com/', hosts: ['t.bilibili.com'],
+    format: 'plain', noLink: true, titleLimit: 20, topics: 'hash', maxChars: 1000, shortTitle: true,
+    editorTitle: ['input[placeholder*="标题"]'],
+    editorBody: ['.bili-rich-textarea__inner', '[contenteditable="true"]', 'textarea'],
+    coverInput: ['input[type="file"][accept*="image"]'],
+    accountName: ['.bili-dyn-my-info__name', '[class*="user-name"]', '.nickname-item'],
+    works: ['.bili-dyn-item', '[class*="dyn-content"]']
+  },
+  {
+    key: 'bilibili', name: 'B站专栏', icon: 'B', color: '#00a1d6',
+    kind: 'article', badge: '文章', capabilityHint: '',
+    url: 'https://member.bilibili.com/platform/upload/text/article', hosts: ['member.bilibili.com', 'bilibili.com'],
+    format: 'rich', noLink: true, titleLimit: 60, topics: 'label', maxChars: 0,
+    editorTitle: ['input[placeholder*="标题"]', 'textarea[placeholder*="标题"]'],
+    editorBody: ['.ql-editor', '[contenteditable="true"]'],
+    coverInput: ['input[type="file"][accept*="image"]'],
+    accountName: ['[class*="user-name"]', '.header-entry-mini', '.name'],
+    works: ['[class*="article-item"]']
+  },
+  {
+    key: 'douyin', name: '抖音文章', icon: '抖', color: '#161823',
+    kind: 'article', badge: '文章', capabilityHint: '',
+    url: 'https://creator.douyin.com/creator-micro/content/upload', hosts: ['creator.douyin.com', 'douyin.com'],
+    format: 'plain', noLink: true, titleLimit: 30, topics: 'hash', maxChars: 1000, shortTitle: true,
+    editorTitle: ['input[placeholder*="标题"]', '[placeholder*="标题"]'],
+    editorBody: ['[contenteditable="true"]', '.ql-editor', 'textarea'],
+    coverInput: ['input[type="file"][accept*="image"]'],
+    accountName: ['[class*="user-name"]', '[class*="name-"]', '.semi-avatar'],
+    works: ['[class*="item"]']
+  },
+  {
+    key: 'juejin_pins', name: '掘金沸点', icon: '沸', color: '#1e80ff',
+    kind: 'dynamic', badge: '动态', capabilityHint: '短动态',
+    url: 'https://juejin.cn/pins', hosts: ['juejin.cn/pins'],
+    format: 'plain', noLink: false, titleLimit: 30, topics: 'hash', maxChars: 1000, shortTitle: true,
+    editorTitle: ['input[placeholder*="标题"]'],
+    editorBody: ['.rich-editor[contenteditable="true"]', '[contenteditable="true"]', 'textarea'],
+    coverInput: ['input[type="file"][accept*="image"]'],
+    accountName: ['.username', '[class*="user-name"]', '.avatar-wrapper'],
+    works: ['.pin-item', '[class*="pin-list"]']
+  },
+  {
+    key: 'juejin', name: '掘金文章', icon: '掘', color: '#1e80ff',
+    kind: 'article', badge: '文章', capabilityHint: '支持 Markdown',
+    url: 'https://juejin.cn/editor/drafts/new', hosts: ['juejin.cn'],
+    format: 'markdown', noLink: false, titleLimit: 80, topics: 'label', maxChars: 0,
+    editorTitle: ['input.title-input', 'input[placeholder*="标题"]'],
+    editorBody: ['.CodeMirror textarea', '.bytemd-editor textarea', '[contenteditable="true"]', 'textarea'],
+    coverInput: ['input[type="file"][accept*="image"]'],
+    accountName: ['.user-name', '.username', '[class*="user-name"]'],
+    works: ['.entry-list .item', '[class*="article-item"]']
+  },
+  {
+    key: 'csdn', name: 'CSDN 博客', icon: 'C', color: '#fc5531',
+    kind: 'article', badge: '文章', capabilityHint: '支持 Markdown',
+    url: 'https://editor.csdn.net/md/', hosts: ['editor.csdn.net', 'mp.csdn.net', 'blog.csdn.net'],
+    format: 'markdown', noLink: false, titleLimit: 100, topics: 'label', maxChars: 0,
+    editorTitle: ['input.article-bar__title', 'input[placeholder*="标题"]', 'textarea[placeholder*="标题"]'],
+    editorBody: ['.editor__inner[contenteditable="true"]', '[contenteditable="true"]', 'textarea'],
+    coverInput: ['input[type="file"][accept*="image"]'],
+    accountName: ['.user-name', '[class*="user-name"]', '.nick-name'],
+    works: ['.article-list-item', '[class*="article-item"]']
+  },
+  {
+    key: 'jianshu', name: '简书', icon: '简', color: '#ea6f5a',
+    kind: 'article', badge: '文章', capabilityHint: '',
+    url: 'https://www.jianshu.com/writer', hosts: ['jianshu.com'],
+    format: 'rich', noLink: false, titleLimit: 80, topics: 'none', maxChars: 0,
+    editorTitle: ['input._24i7u', 'input[placeholder*="标题"]', 'input[type="text"]'],
+    editorBody: ['.kalamu-area[contenteditable="true"]', '#arthur-editor', '[contenteditable="true"]', 'textarea'],
+    coverInput: ['input[type="file"][accept*="image"]'],
+    accountName: ['[class*="user-name"]', '.nickname'],
+    works: ['[class*="note-item"]', '._25Ilv']
+  },
+  {
+    key: 'smzdm', name: '什么值得买', icon: '值', color: '#e62828',
+    kind: 'article', badge: '文章', capabilityHint: '适合评测好物',
+    url: 'https://post.smzdm.com/tougao/', hosts: ['post.smzdm.com', 'smzdm.com'],
+    format: 'rich', noLink: true, titleLimit: 30, topics: 'label', maxChars: 0,
+    editorTitle: ['textarea.article-title', 'textarea[placeholder*="标题"]', 'input[placeholder*="标题"]', '#title'],
+    editorBody: ['.ProseMirror[contenteditable="true"]', '.ProseMirror', '.ql-editor', '[contenteditable="true"]', '#ueditor_0'],
+    coverInput: ['input[type="file"][accept*="image"]'],
+    accountName: ['.J_nav_username', '.nav-username', '.J_user_entry', '[class*="username"]', '[class*="user-name"]', '.nick-name', '.user-info-name'],
+    works: ['[class*="article-item"]', '[class*="post-item"]']
+  },
+  {
+    key: 'xiaoheihe', name: '小黑盒', icon: '盒', color: '#1b1f24',
+    kind: 'article', badge: '文章', capabilityHint: '游戏数码社区',
+    url: 'https://creator.xiaoheihe.cn/creator', hosts: ['creator.xiaoheihe.cn', 'xiaoheihe.cn'],
+    format: 'rich', noLink: true, titleLimit: 30, topics: 'hash', maxChars: 0,
+    editorTitle: ['.editor-title__container .ProseMirror[contenteditable="true"]', '.editor-title__container [contenteditable="true"]', 'input[placeholder*="标题"]', 'textarea[placeholder*="标题"]'],
+    editorBody: ['.article__edit-content--inner .ProseMirror[contenteditable="true"]', '.article__edit-content--inner [contenteditable="true"]', '.hb-editor[contenteditable="true"]', '[contenteditable="true"]'],
+    coverInput: ['input[type="file"][accept*="image"]'],
+    accountName: ['.creator-nav-user-info-name', '.creator-nav-user-info', 'img[alt$="头像"]', '[class*="user-info-name"]', '[class*="user-name"]', '[class*="username"]', '[class*="nickname"]'],
+    works: ['.creator-content-item__title', '[class*="content-item__title"]', '[class*="article-item"]']
+  },
+  {
+    key: 'yidian', name: '一点号', icon: '点', color: '#e53935',
+    kind: 'article', badge: '文章', capabilityHint: '不支持动图',
+    url: 'https://mp.yidianzixun.com/', hosts: ['mp.yidianzixun.com'],
+    format: 'rich', noLink: true, titleLimit: 64, topics: 'label', maxChars: 0,
+    editorTitle: ['input.post-title', 'input[placeholder*="标题"]', 'textarea[placeholder*="标题"]'],
+    editorBody: ['.editor-content[contenteditable="true"]', '.medium-editor-element[contenteditable="true"]', '.ql-editor', '[contenteditable="true"]', '#ueditor_0'],
+    coverInput: ['input[type="file"][accept*="image"]'],
+    accountName: ['[class*="user-name"]', '[class*="account-name"]'],
+    works: ['[class*="article-item"]']
+  },
+  {
+    key: 'qie', name: '企鹅号', icon: '鹅', color: '#2b7bf5',
+    kind: 'article', badge: '文章', capabilityHint: '',
+    url: 'https://om.qq.com/article/articlePublish', hosts: ['om.qq.com'],
+    format: 'rich', noLink: true, titleLimit: 30, topics: 'label', maxChars: 0,
+    editorTitle: ['input[placeholder*="标题"]', 'textarea[placeholder*="标题"]'],
+    editorBody: ['.ql-editor', '.ProseMirror', '[contenteditable="true"]'],
+    coverInput: ['input[type="file"][accept*="image"]'],
+    accountName: ['[class*="user-name"]', '.om-header-name'],
+    works: ['[class*="article-item"]']
+  },
+  {
+    key: 'dayu', name: '大鱼号', icon: '鱼', color: '#ff6d00',
+    kind: 'article', badge: '文章', capabilityHint: '',
+    url: 'https://mp.dayu.com/', hosts: ['mp.dayu.com'],
+    format: 'rich', noLink: true, titleLimit: 30, topics: 'label', maxChars: 0,
+    editorTitle: ['input[placeholder*="标题"]', 'textarea[placeholder*="标题"]'],
+    editorBody: ['.ql-editor', '[contenteditable="true"]', '#ueditor_0'],
+    coverInput: ['input[type="file"][accept*="image"]'],
+    accountName: ['[class*="user-name"]', '.wm-header-name'],
+    works: ['[class*="article-item"]']
+  },
+  {
+    key: 'sohu', name: '搜狐号', icon: '狐', color: '#f5b800',
+    kind: 'article', badge: '文章', capabilityHint: '',
+    url: 'https://mp.sohu.com/mpfe/v4/contentManagement/news/addarticle', hosts: ['mp.sohu.com'],
+    format: 'rich', noLink: true, titleLimit: 60, topics: 'label', maxChars: 0,
+    editorTitle: ['input[placeholder*="标题"]', 'textarea[placeholder*="标题"]'],
+    editorBody: ['.ql-editor', '[contenteditable="true"]', '#ueditor_0'],
+    coverInput: ['input[type="file"][accept*="image"]'],
+    accountName: ['[class*="user-name"]', '.user-name'],
+    works: ['[class*="article-item"]']
+  },
+  {
+    key: 'cto51', name: '51CTO', icon: '51', color: '#d81e06',
+    kind: 'article', badge: '文章', capabilityHint: '支持 Markdown',
+    url: 'https://blog.51cto.com/blogger/publish', hosts: ['blog.51cto.com'],
+    format: 'markdown', noLink: false, titleLimit: 80, topics: 'label', maxChars: 0,
+    editorTitle: ['input[placeholder*="标题"]', '#title'],
+    editorBody: ['.CodeMirror textarea', '[contenteditable="true"]', 'textarea'],
+    coverInput: ['input[type="file"][accept*="image"]'],
+    accountName: ['[class*="user-name"]', '.user-name'],
+    works: ['[class*="article-item"]']
+  },
+  {
+    key: 'sspai', name: '少数派', icon: '派', color: '#d71a1b',
+    kind: 'article', badge: '文章', capabilityHint: '数码效率精选',
+    url: 'https://sspai.com/write', hosts: ['sspai.com'],
+    format: 'rich', noLink: false, titleLimit: 80, topics: 'label', maxChars: 0,
+    editorTitle: ['input[placeholder*="标题"]', 'textarea[placeholder*="标题"]'],
+    editorBody: ['.ProseMirror', '.ql-editor', '[contenteditable="true"]'],
+    coverInput: ['input[type="file"][accept*="image"]'],
+    accountName: ['[class*="user-name"]', '.nickname', '.user-info'],
+    works: ['[class*="article-item"]', '.articleCard']
+  }
+];
+
+function pBy(key) { return PLATFORMS.filter(function (p) { return p.key === key; })[0] || null; }
+
+/* 精准平台匹配：优先匹配路径/子域更具体的 hosts（如 t.bilibili.com 优先于 bilibili.com） */
+function matchPlatform(url) {
+  let parsed;
+  try { parsed = new URL(url); } catch (e) { return null; }
+  if (!['http:', 'https:'].includes(parsed.protocol)) return null;
+  if (parsed.hostname === '127.0.0.1' && parsed.pathname === '/__demo') {
+    return pBy(parsed.searchParams.get('platform'));
+  }
+  var best = null, bestLen = -1;
+  for (var i = 0; i < PLATFORMS.length; i++) {
+    var p = PLATFORMS[i];
+    for (var j = 0; j < p.hosts.length; j++) {
+      var h = p.hosts[j];
+      const slash = h.indexOf('/');
+      const domain = slash < 0 ? h : h.slice(0, slash);
+      const route = slash < 0 ? '' : h.slice(slash);
+      if (parsed.hostname !== domain && !parsed.hostname.endsWith('.' + domain)) continue;
+      if (route && parsed.pathname !== route && !parsed.pathname.startsWith(route + '/')) continue;
+      if (h.length > bestLen) {
+        best = p;
+        bestLen = h.length;
+      }
+    }
+  }
+  return best;
+}
+
+/* 注入：抓取账号名、登录态、粉丝/关注、近期作品。抓不到就明确返回空，不编数据。 */
+function scrapeExpr(p) {
+  return '(async function(){' +
+    'var CFG=' + JSON.stringify({ key: p.key, accountName: p.accountName, works: p.works }) + ';' +
+    'function t(e){return e?(e.innerText||e.textContent||e.value||"").trim().replace(/\\s+/g," "):"";}' +
+    'function first(ss,root){for(var i=0;i<(ss||[]).length;i++){try{var e=(root||document).querySelector(ss[i]);if(e){var v=t(e)||e.getAttribute("alt")||e.getAttribute("title")||"";if(v)return {el:e,text:v};}}catch(x){}}return null;}' +
+    'function all(ss){for(var i=0;i<(ss||[]).length;i++){try{var l=document.querySelectorAll(ss[i]);if(l&&l.length)return Array.prototype.slice.call(l);}catch(x){}}return [];}' +
+    'function metric(label){var s=document.body?document.body.innerText||"":"";var re=new RegExp(label+"[^0-9]{0,8}([0-9][0-9.,]*\\\\s*[万wWkK]?)");var m=s.match(re);return m?m[1].trim():"";}' +
+    'var hit=first(CFG.accountName);' +
+    'var acc=hit?hit.text.replace(/^点击打开/,"").replace(/的主页$/,"").replace(/头像$/,"").replace(/ID:\\s*\\d+.*$/i,"").trim().slice(0,40):"";' +
+    'if(/^(未登录|登录|立即登录|去登录)$/.test(acc)||/个人中心|我的关注|我的文章|消息中心|创作中心/.test(acc))acc="";' +
+    'var u=location.href.toLowerCase();' +
+    'var bodyTxt=(document.body?document.body.innerText:"").slice(0,1200);' +
+    'var looksLogin=/login|signin|passport|sso|oauth/.test(u)||(!!document.querySelector("input[type=password]")&&!acc)||(/扫码登录|手机验证码登录|账号密码登录|请先登录/.test(bodyTxt)&&!acc)||(CFG.key==="xiaoheihe"&&/未登录/.test(bodyTxt)&&!acc);' +
+    'var isEditPage=!!document.querySelector(".ProseMirror,.public-DraftEditor-content,#ueditor_0");' +
+    'var fans=isEditPage?"":(metric("粉丝")||metric("关注者"));' +
+    'var following=isEditPage?"":metric("关注");' +
+    'var articles="",likes="",totalReads="",income="",badgeText="",yesterdayReads="",yesterdayShares="",yesterdayNewFans="",avatar="";' +
+    'var apiWorks=[];' +
+    'var fullTxt=(document.body?document.body.innerText:"");' +
+    'function pickNum(re){var mm=fullTxt.match(re);return mm?String(mm[1]).trim():"";}' +
+    'function fmtWan(n){var v=Number(n);if(!isFinite(v)||v<=0)return "";if(v>=10000)return (v/10000).toFixed(v>=100000?1:2).replace(/\\.0+$/,"")+"万";return String(Math.round(v));}' +
+    'if(!looksLogin){' +
+    ' try{' +
+    '  if(CFG.key==="wechat"){' +
+    '   fans=pickNum(/总用户数[\\s\\S]{0,16}?([0-9][0-9,]*)/)||fans;' +
+    '   articles=pickNum(/原创内容[\\s\\S]{0,16}?([0-9][0-9,]*)/);' +
+    '   yesterdayReads=pickNum(/昨日阅读(?:\\(人\\))?[\\s\\S]{0,16}?([0-9][0-9,]*)/);' +
+    '   yesterdayShares=pickNum(/昨日分享(?:\\(人\\))?[\\s\\S]{0,16}?([0-9][0-9,]*)/);' +
+    '   yesterdayNewFans=pickNum(/昨日新增关注(?:\\(人\\))?[\\s\\S]{0,16}?([+-]?[0-9][0-9,]*)/);' +
+    '  }else if(CFG.key==="zhihu"){' +
+    '   var zr=await fetch("https://www.zhihu.com/api/v4/me?include=url_token,follower_count,following_count,articles_count,voteup_count,thanked_count",{credentials:"include"});' +
+    '   if(zr.ok){var zj=await zr.json();if(zj&&zj.name){' +
+    '    acc=String(zj.name).slice(0,40);' +
+    '    if(zj.follower_count!=null)fans=String(zj.follower_count);' +
+    '    if(zj.following_count!=null)following=String(zj.following_count);' +
+    '    if(zj.articles_count!=null)articles=String(zj.articles_count);' +
+    '    if(zj.voteup_count!=null)likes=String(zj.voteup_count);' +
+    '    if(zj.avatar_url)avatar=String(zj.avatar_url);' +
+    '    if(zj.url_token){' +
+    '     var zar=await fetch("https://www.zhihu.com/api/v4/members/"+encodeURIComponent(zj.url_token)+"/articles?limit=5&offset=0&sort_by=created",{credentials:"include"}).catch(function(){return null;});' +
+    '     if(zar&&zar.ok){var zaj=await zar.json();(zaj.data||[]).forEach(function(it){if(it&&it.title)apiWorks.push({title:String(it.title).slice(0,60),metric:it.voteup_count!=null?(it.voteup_count+" 赞"):""});});}' +
+    '    }' +
+    '   }}' +
+    '  }else if(CFG.key==="smzdm"){' +
+    '   articles=pickNum(/已发布\\s*([0-9][0-9,]*)\\s*篇/);' +
+    '   var sr=await fetch("https://zhiyou.smzdm.com/web/user/ajax_get_my_info",{credentials:"include"}).catch(function(){return null;});' +
+    '   if(sr&&sr.ok){var sj=await sr.json();var sd=sj&&sj.data;if(sd){' +
+    '    if(sd.user&&sd.user.nickname)acc=String(sd.user.nickname).slice(0,40);' +
+    '    if(sd.user&&sd.user.avatar)avatar=String(sd.user.avatar);' +
+    '    if(sd.follow_stats){if(sd.follow_stats.fans!=null)fans=String(sd.follow_stats.fans);if(sd.follow_stats.following!=null)following=String(sd.follow_stats.following);}' +
+    '    if(sd.tab_counts&&sd.tab_counts.article!=null)articles=String(sd.tab_counts.article);' +
+    '    if(Array.isArray(sd.details)){' +
+    '     sd.details.forEach(function(d){' +
+    '      if(d.id==="star"&&d.value)badgeText=String(d.value);' +
+    '      if(d.id==="like"&&d.value){var lm=String(d.value).match(/获赞([0-9.,万wW]+)/);if(lm)likes=lm[1];}' +
+    '     });' +
+    '    }' +
+    '   }}' +
+    '   var sar=await fetch("https://post.m.smzdm.com/ajax_m/get_master_long_article_page?page=1&limit=5",{credentials:"include"}).catch(function(){return null;});' +
+    '   if(sar&&sar.ok){var saj=await sar.json();((saj&&saj.data&&saj.data.rows)||[]).forEach(function(it){if(it&&it.article_title)apiWorks.push({title:String(it.article_title).slice(0,60),metric:it.article_channel_name||""});});}' +
+    '  }else if(CFG.key==="xiaoheihe"){' +
+    '   var xlv=pickNum(/\\b(Lv\\.\\d+)\\b/);if(xlv)badgeText=xlv;' +
+    '   if(!isEditPage){' +
+    '    fans=pickNum(/粉丝\\s+([0-9][0-9.,万wW]*)/);' +
+    '    following=pickNum(/关注\\s+([0-9][0-9.,万wW]*)/);' +
+    '    likes=pickNum(/获赞与收藏\\s+([0-9][0-9.,万wW]*)/);' +
+    '   }' +
+    '   var xav=document.querySelector("img[alt$=\\"头像\\"]");if(xav&&xav.src)avatar=xav.src;' +
+    '  }else if(CFG.key==="toutiao"&&/mp\\.toutiao\\.com/.test(u)){' +
+    '   var tr=await fetch("/mp/agw/media/get_media_info",{credentials:"include"}).catch(function(){return null;});' +
+    '   if(tr&&tr.ok){var tj=await tr.json();var ts=JSON.stringify(tj);' +
+    '    if(!acc){var tm=ts.match(/"(?:screen_name|media_name|nick_name)"\\s*:\\s*"([^"]+)"/);if(tm)acc=tm[1].slice(0,40);}' +
+    '    var tav=ts.match(/"(?:avatar_url|media_avatar)"\\s*:\\s*"([^"]+)"/);if(tav)avatar=tav[1];' +
+    '   }' +
+    '   var tm2=await fetch("/mp/fe_api/home/merge_v2?app_id=1231",{credentials:"include"}).catch(function(){return null;});' +
+    '   if(tm2&&tm2.ok){var mj=await tm2.json();var md=mj&&mj.data;' +
+    '    var st=md&&md.statistic&&md.statistic.data;' +
+    '    if(st){' +
+    '     if(st.total_subscribe_count!=null)fans=String(st.total_subscribe_count);' +
+    '     if(st.total_read_play_count!=null)totalReads=fmtWan(st.total_read_play_count);' +
+    '     if(st.total_income!=null)income="¥"+Number(st.total_income).toFixed(2);' +
+    '     if(st.yesterday_read_count!=null)yesterdayReads=String(st.yesterday_read_count);' +
+    '    }' +
+    '    var wc=md&&md.works&&md.works.contents;' +
+    '    if(Array.isArray(wc)){wc.slice(0,5).forEach(function(w){var at=w&&w.article_attr;if(at&&at.title)apiWorks.push({title:String(at.title).slice(0,60),metric:at.type_desc||""});});}' +
+    '   }' +
+    '  }else if(CFG.key==="baijiahao"&&/baijiahao\\.baidu\\.com/.test(u)){' +
+    '   var br=await fetch("/builder/app/appinfo",{credentials:"include"}).catch(function(){return null;});' +
+    '   if(br&&br.ok){var bj=await br.json();var bu=bj&&bj.data&&bj.data.user;if(bu){' +
+    '    var bname=String(bu.name||bu.app_name||bu.uname||"").slice(0,40);if(bname)acc=bname;' +
+    '    if(bu.avatar)avatar=String(bu.avatar);' +
+    '    if(bu.app_level_desc)badgeText=String(bu.app_level_desc);' +
+    '   }}' +
+    '   var bh=await fetch("/pcui/home/index",{credentials:"include"}).catch(function(){return null;});' +
+    '   if(bh&&bh.ok){var bhj=await bh.json();var cd=bhj&&bhj.data&&bhj.data.coreData;if(cd){' +
+    '    if(cd.fansCount!=null)fans=String(cd.fansCount);' +
+    '    if(cd.viewCount!=null)totalReads=fmtWan(cd.viewCount);' +
+    '   }}' +
+    '   var bhs=await fetch("/author/eco/statistic/getauthorhistory",{credentials:"include"}).catch(function(){return null;});' +
+    '   if(bhs&&bhs.ok){var bhsj=await bhs.json();var tot=bhsj&&bhsj.data&&bhsj.data.total;if(tot){' +
+    '    if(tot.publish_count!=null)articles=String(tot.publish_count);' +
+    '    if(!totalReads&&tot.view_count!=null)totalReads=fmtWan(tot.view_count);' +
+    '   }}' +
+    '   var bl=await fetch("/pcui/article/lists?pageSize=5&currentPage=1",{credentials:"include"}).catch(function(){return null;});' +
+    '   if(bl&&bl.ok){var blj=await bl.json();var arr=(blj&&blj.data&&blj.data.list)||[];arr.slice(0,5).forEach(function(it){if(it&&it.title)apiWorks.push({title:String(it.title).slice(0,60),metric:it.read_amount!=null?(it.read_amount+" 阅读"):""});});}' +
+    '  }else if(CFG.key==="yidian"){' +
+    '   var ylv=pickNum(/\\b(LV\\s*\\d+)\\b/i);if(ylv)badgeText=ylv.replace(/\\s+/g," ");' +
+    '   var yrm=fullTxt.match(/阅读量[\\s\\S]{0,16}?累计\\s*([0-9][0-9,]*)[\\s\\S]{0,16}?昨日\\s*([0-9][0-9,]*)/);' +
+    '   if(yrm){var yrn=Number(yrm[1].replace(/,/g,""));if(yrn>0)totalReads=fmtWan(yrn);yesterdayReads=yrm[2];}' +
+    '   var yfm=fullTxt.match(/粉丝量[\\s\\S]{0,16}?累计\\s*([0-9][0-9,]*)/);' +
+    '   if(yfm)fans=yfm[1];' +
+    '  }' +
+    ' }catch(ax){}' +
+    '}' +
+    'var loggedIn=!!acc||(!looksLogin&&!!document.querySelector("[contenteditable=true],#title,textarea[placeholder*=标题],input[placeholder*=标题],.ProseMirror,.ql-editor"));' +
+    'var domWorks=isEditPage?[]:all(CFG.works).slice(0,12).map(function(it){var h=it.querySelector("h1,h2,h3,h4,[class*=title],a");var rawT=t(h||it).replace(/\\s+原创$/,"").trim();return {title:rawT.slice(0,60),metric:""};}).filter(function(w){return w.title&&w.title.length>5&&w.title!==acc&&!/^(文章|图文|视频|昨天|今天|\\d{1,2}-\\d{2}|\\d+\\s+\\d+)/.test(w.title);});' +
+    'var works=apiWorks.length?apiWorks:domWorks;' +
+    'var seen={};works=works.filter(function(w){if(seen[w.title])return false;seen[w.title]=1;return true;});' +
+    'return {account:acc,loggedIn:loggedIn,looksLogin:looksLogin,followers:fans,following:following,articles:articles,likes:likes,totalReads:totalReads,income:income,badgeText:badgeText,yesterdayReads:yesterdayReads,yesterdayShares:yesterdayShares,yesterdayNewFans:yesterdayNewFans,avatar:avatar,works:works,worksCount:works.length,pageTitle:document.title,url:location.href};' +
+    '})()';
+}
+
+/* 下面三个函数随表达式在目标页运行，不依赖 Node 闭包。确认两个输入框相互独立，
+   只在正式写入时选区替换，不预先清稿。隐藏的 CodeMirror 输入框通过编辑器 API 读写。 */
+function findEditors(R, requireTitle, rich, strictDraft = false) {
+  function candidates(selectors, priority) {
+    const found = new Set();
+    for (const selector of selectors || []) {
+      let nodes;
+      try { nodes = document.querySelectorAll(selector); } catch (_) { continue; }
+      for (let el of nodes) {
+        const cm = el.closest('.CodeMirror');
+        if (cm && cm.CodeMirror) el = cm;
+        else if (!el.matches('input,textarea,iframe') && !el.isContentEditable)
+          el = el.querySelector('[contenteditable=true],textarea,input,iframe');
+        if (!el || el.readOnly || el.disabled || el.getAttribute('aria-readonly') === 'true') continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 8 || rect.height < 8 || getComputedStyle(el).visibility === 'hidden') continue;
+        if (el.tagName === 'IFRAME') el = el.contentDocument?.body;
+        if (el && (el.isContentEditable || el.matches('textarea,input:not([type]),input[type=text]') ||
+            (el.CodeMirror?.setValue && el.CodeMirror.getValue && !el.CodeMirror.getOption?.('readOnly')))) {
+          if (priority && !found.has(el)) priority.set(el, selector);
+          found.add(el);
+        }
+      }
+    }
+    return Array.from(found);
+  }
+  const titleMatches = strictDraft && new Map(), bodyMatches = strictDraft && new Map();
+  const titles = candidates(R.editorTitle, titleMatches);
+  const bodies = candidates(R.editorBody, bodyMatches);
+  const distinct = (a, b) => !a || (!a.contains(b) && !b.contains(a));
+  let title = titles[0];
+  let body = bodies.find(b => distinct(title, b));
+  if (!body && !requireTitle && bodies.length && !/标题/.test(bodies[0].placeholder || bodies[0].dataset.placeholder || '')) {
+    title = null;
+    body = bodies[0];
+  }
+  if (!body || (requireTitle && !title)) return { error: '未找到独立可写的标题框或正文框，请在设置中校准' };
+  if (strictDraft) {
+    // 同一优先级命中第二个独立输入区时，不能仅凭页面顺序决定写入哪份草稿。
+    const ambiguous = (chosen, matches) => chosen && Array.from(matches).some(([el, selector]) =>
+      selector === matches.get(chosen) && distinct(title, el) && distinct(body, el));
+    if (ambiguous(title, titleMatches) || ambiguous(body, bodyMatches))
+      return { error:'匹配到多个编辑区，请确认平台的空白编辑页或校准控件' };
+  }
+  if (rich && (!body.isContentEditable || body.contentEditable === 'plaintext-only'))
+    return { error: '正文框不支持富文本，请切换编辑模式或校准正文框' };
+  return { title, body };
+}
+
+function editorCheckExpr(task, rule) {
+  const requireTitle = !!task.title && pBy(task.platform)?.kind === 'article';
+  return '(function(){var fields=(' + findEditors.toString() + ')(' + JSON.stringify(rule) + ',' + requireTitle + ',' + !!task.rich + ');' +
+    'var titleCE=!!fields.title?.isContentEditable;return {titleCE,error:fields.error};})()';
+}
+
+/* 按去空白后的字符位置核对章节、强调和分段，兼容 strong→带字重的 span、
+   p→div/br、分拆文本节点等转换。忽略编辑器自身的 style，不拿空壳标签当成功。 */
+function inspectContent(root, expected) {
+  let text = '';
+  const breaks = new Set(), headings = [], bold = [], styles = new Set();
+  const blocks = { list:0, quote:0, table:0, code:0 }, code = [];
+  const typography = { color:[], fontSize:[], lineHeight:[], letterSpacing:[], textIndent:[], marginBottom:[] };
+  const properties = Object.keys(typography);
+  const visual = properties.concat(['backgroundColor','textAlign','borderLeftColor','marginTop','paddingLeft','fontFamily']);
+  let images = 0, broken = 0, pending = 0;
+  function visit(el, inHeading, inBold, inherited, prose) {
+    if (el.nodeType === 3) {
+      const start = text.length;
+      text += el.nodeValue.replace(/[\s\u200b\ufeff]/g, '');
+      // 只要求原稿正文段落的排版。目的页可把 p 换成 div，或把继承样式移到文本 span 上。
+      if (text.length > start && (!expected || prose)) {
+        for (const k of properties) if (inherited[k]) typography[k].push([start, text.length, inherited[k]]);
+      }
+      return;
+    }
+    if (el.nodeType !== 1 || el.hidden || el.style.display === 'none' || el.matches('script,style,template,.ProseMirror-separator')) return;
+    const tag = el.tagName;
+    if (tag === 'IMG') {
+      images++;
+      const src = el.getAttribute('src') || '';
+      const lazy = el.getAttribute('data-src') || '';
+      const remote = /^(?:https?:)?\/\//i;
+      if (!src && !lazy || /^\/api\/(?:media|cover)\//i.test(src || lazy) ||
+          (!expected && src && el.complete && !el.naturalWidth && !(remote.test(lazy) && lazy !== src))) broken++;
+      else if (!expected && !remote.test(src) && !remote.test(lazy)) pending++;
+      return;
+    }
+    const start = text.length;
+    const block = /^(P|DIV|SECTION|ARTICLE|BR|LI|TR|TD|TH|H[1-6]|BLOCKQUOTE|PRE|FIGCAPTION)$/.test(tag);
+    if (block) breaks.add(start);
+    if (tag === 'LI') blocks.list++;
+    if (tag === 'BLOCKQUOTE') blocks.quote++;
+    if (tag === 'TABLE') blocks.table++;
+    if (tag === 'PRE') {
+      blocks.code++;
+      code.push(el.textContent.replace(/\r\n?/g, '\n').replace(/\n+$/, ''));
+    }
+    const heading = /^H[1-6]$/.test(tag) || el.getAttribute('role') === 'heading';
+    // Chromium 原生插入会省去与表头默认字重相同的声明。回读按实际显示字重核对。
+    const semanticBold = /^(STRONG|B|TH)$/.test(tag);
+    const weight = !expected && semanticBold && el.isConnected
+      ? el.ownerDocument.defaultView.getComputedStyle(el).fontWeight : el.style.fontWeight;
+    const heavy = weight ? weight === 'bold' || Number(weight) >= 600 : semanticBold;
+    let current = inherited;
+    if (el.hasAttribute('style')) {
+      current = { ...inherited };
+      for (const k of visual) if (el.style[k]) styles.add(k);
+      for (const k of properties) if (el.style[k]) current[k] = el.style[k];
+    }
+    if (expected && tag === 'P') {
+      prose = !el.closest('blockquote,li,td,th,figcaption') && !heading && !heavy;
+      // 段间距不继承，外层容器的 margin 不能当成每段的排版。
+      current = { ...current, marginBottom:el.style.marginBottom };
+    }
+    for (const child of el.childNodes) visit(child, inHeading || heading, inBold || heavy, current, prose);
+    if (text.length > start) {
+      if (heading) headings.push([start, text.length]);
+      if (heavy && !heading && !inHeading && !inBold) bold.push([start, text.length]);
+    }
+    if (block) breaks.add(text.length);
+  }
+  for (const node of root.childNodes) visit(node, false, false, {}, false);
+  breaks.delete(0);
+  breaks.delete(text.length);
+  return { text, breaks, headings, bold, styles, typography, blocks, code, images, broken, pending };
+}
+
+async function fillInEditor(T, R, locate, inspect, checkDraft) {
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const detail = [];
+  const fail = reason => ({ filled:0, bodyWritten:false, titleWritten:false, detail, reason });
+  const pool = !T.checkOnly && window.__glMediaPool;
+  if (pool) {
+    T.html = T.html.replace(/src="(\/api\/(?:media|cover)\/[^"]+)"/gi, (all, url) => pool[url] ? 'src="' + pool[url] + '"' : all);
+    delete window.__glMediaPool;
+  }
+  const { title, body, error } = locate(R, T.requireTitle, T.rich, !!checkDraft);
+  if (error) return fail(error);
+  if (!(T.rich ? T.html : T.body).trim()) return fail('待写入正文为空，已保留原稿');
+
+  // 草稿预检查到正式写入之间，平台可能自动恢复上次编辑的内容。
+  // 每个实际写入点都要重新核对，写标题时正文已经填妥，只检查标题是否仍为空。
+  function guard(titleOnly = false) {
+    if (!checkDraft) return;
+    const current = locate(R, T.requireTitle, T.rich, true);
+    if (current.error || current.title !== title || current.body !== body)
+      throw new Error('平台编辑框已变化，请到编辑页核对后再试');
+    const result = checkDraft(current, titleOnly);
+    if (!result.empty) throw new Error(result.reason);
+  }
+
+  function select(el) {
+    const d = el.ownerDocument;
+    el.focus();
+    const range = d.createRange();
+    range.selectNodeContents(el.querySelector('[data-contents=true]') || el);
+    const selection = d.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+  function writeText(el, value) {
+    guard(el === title);
+    if (el.CodeMirror) return el.CodeMirror.setValue(value);
+    if (el.matches('textarea,input')) {
+      const win = el.ownerDocument.defaultView;
+      const prototype = el.tagName === 'TEXTAREA' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(prototype, 'value').set.call(el, value);
+      for (const name of ['input','change']) el.dispatchEvent(new win.Event(name, { bubbles:true }));
+      return;
+    }
+    select(el);
+    guard(el === title);
+    el.ownerDocument.execCommand('insertText', false, value);
+  }
+  function readText(el) {
+    return el.CodeMirror ? el.CodeMirror.getValue() : (el.value ?? el.innerText);
+  }
+  async function writeRich(el) {
+    guard();
+    if (T.platform === 'yidian') {
+      for (let parent = el; parent; parent = parent.parentElement) {
+        const vm = parent.__vue__;
+        if (typeof vm?.editor?.setContent === 'function') {
+          vm.editor.setContent(T.html);
+          vm.updateEditorContent?.();
+          return '平台编辑器';
+        }
+      }
+    }
+    const d = el.ownerDocument, win = d.defaultView;
+    select(el);
+    const before = el.innerHTML;
+    // 给框架时间同步选区。粘贴一旦被接管或发生变化，就只回读，绝不追加或降级再写。
+    await wait(70);
+    guard();
+    if (win.DataTransfer && win.ClipboardEvent) {
+      const data = new win.DataTransfer();
+      data.setData('text/html', T.html);
+      data.setData('text/plain', T.body);
+      const event = new win.ClipboardEvent('paste', { clipboardData:data, bubbles:true, cancelable:true });
+      const accepted = !el.dispatchEvent(event);
+      if (accepted || el.matches('.ProseMirror,.ql-editor,.public-DraftEditor-content,[data-contents=true]')) return '粘贴';
+      await wait(600);
+      if (el.innerHTML !== before) return '粘贴';
+    }
+    // 普通可编辑区的合成 paste 没有浏览器默认动作。仅在原选区仍有效时执行一次原生插入。
+    const selection = d.getSelection();
+    if (!el.isConnected || !selection?.rangeCount || !el.contains(selection.getRangeAt(0).commonAncestorContainer))
+      throw new Error('编辑器选区已变化，已停止写入');
+    guard();
+    d.execCommand('insertHTML', false, T.html);
+    return '原生插入';
+  }
+
+  // 编辑器可能把一个强调范围拆成若干 span，按覆盖区间比较，不按标签数量比较。
+  function covered(source, output) {
+    let count = 0, i = 0;
+    for (const [start, end, value] of source) {
+      let cursor = start;
+      while (i < output.length && output[i][1] <= cursor) i++;
+      for (let j = i; j < output.length && output[j][0] <= cursor; j++) {
+        if (value && value !== output[j][2]) break;
+        cursor = Math.max(cursor, output[j][1]);
+        if (cursor >= end) { count++; break; }
+      }
+    }
+    return count;
+  }
+  function checkRich(src, dest) {
+    const problems = [], notes = [];
+    if (src.text !== dest.text) problems.push('正文与原稿不一致，可能被截断、重复或未粘贴');
+    else {
+      // 复刻模板有时把 01 和章节名称放在两个块里，平台可将其合成同一标题。
+      const merged = new Set();
+      let previous = 0;
+      const headingStarts = new Set(src.headings.map(([at]) => at));
+      for (const at of src.breaks) {
+        if (!dest.breaks.has(at) && headingStarts.has(at) &&
+            /^(?:第?[一二三四五六七八九十百零〇\d]{1,4}[.、章：:]?)$/.test(src.text.slice(previous, at))) merged.add(at);
+        previous = at;
+      }
+      const lost = Array.from(src.breaks).filter(at => !dest.breaks.has(at) && !merged.has(at)).length;
+      if (lost) problems.push('丢失 ' + lost + ' 处分段');
+      if (src.headings.length) {
+        const displayed = [...dest.headings, ...dest.bold].sort((a,b) => a[0] - b[0]);
+        const n = covered(src.headings, displayed);
+        if (n !== src.headings.length) problems.push('章节标题样式保留 ' + n + '/' + src.headings.length);
+        else notes.push('章节 ' + n + ' 处' + (dest.headings.length < n ? '（部分转加粗）' : ''));
+      }
+      if (src.bold.length) {
+        const n = covered(src.bold, dest.bold);
+        if (n !== src.bold.length) problems.push('加粗保留 ' + n + '/' + src.bold.length);
+        else notes.push('加粗 ' + n + ' 处');
+      }
+    }
+    const lostBlocks = Object.keys(src.blocks).filter(k => src.blocks[k] > dest.blocks[k])
+      .map(k => ({list:'列表',quote:'引用',table:'表格',code:'代码块'})[k]);
+    if (lostBlocks.length) problems.push(lostBlocks.join('、') + '结构丢失');
+    if (src.code.length && src.code.length === dest.code.length && src.code.some((block,i) => block !== dest.code[i]))
+      problems.push('代码块内容或缩进已变化');
+    if (src.images !== dest.images || dest.broken) problems.push('有效配图 ' + (dest.images - dest.broken) + '/' + src.images + ' 张');
+    else if (dest.images) notes.push('配图 ' + dest.images + ' 张');
+    if (dest.pending && (T.checkOnly || T.platform !== 'wechat')) problems.push('有 ' + dest.pending + ' 张配图仍为临时地址，未确认转存');
+    if (src.styles.size) {
+      const kept = Array.from(src.styles).filter(k => dest.styles.has(k)).length;
+      if (!kept) problems.push('平台过滤了全部内联排版样式');
+      else {
+        notes.push('内联样式保留 ' + kept + '/' + src.styles.size + ' 类' + (kept < src.styles.size ? '，外观可能变化' : ''));
+        const names = { color:'颜色', fontSize:'字号', lineHeight:'行高', letterSpacing:'字距', textIndent:'缩进', marginBottom:'段间距' };
+        const changed = Object.keys(names).filter(k =>
+          covered(src.typography[k], dest.typography[k]) < src.typography[k].length);
+        if (changed.length) {
+          const message = '正文' + changed.map(k => names[k]).join('、') + '已变化';
+          if (T.checkOnly) problems.push(message);
+          else notes.push(message + '，请到平台核对，工作台将阻止发布');
+        }
+      }
+    }
+    return { problems, notes };
+  }
+
+  let src, mode;
+  if (T.rich) {
+    const template = document.createElement('template');
+    template.innerHTML = T.html;
+    src = inspect(template.content, true);
+    if (src.broken && !T.checkOnly) return fail('正文有未准备好的配图，已保留原稿');
+    if (!src.text && !src.images) return fail('富文本正文为空，已保留原稿');
+  } else {
+    mode = T.markdown ? 'Markdown 原文' : '纯文本';
+  }
+  if (!T.checkOnly) {
+    try {
+      if (T.rich) mode = await writeRich(body);
+      else writeText(body, T.body);
+    } catch (e) { return fail(e.message || '无法核对正文框，已停止写入'); }
+  }
+  function verify() {
+    if (!body.isConnected) return { problems:['正文框已变化'] };
+    if (T.rich) return checkRich(src, inspect(body, false));
+    const normalize = value => String(value).replace(/\r\n?/g, '\n').replace(/\n+$/, '').replace(/\xa0/g, ' ');
+    const value = normalize(readText(body));
+    const source = normalize(T.body);
+    // innerText 在相邻 p 之间会补空行。纯文本核对非空段落的边界，Markdown 则保留所有换行。
+    const ok = T.markdown ? value === source : value.replace(/\n+/g, '\n') === source.replace(/\n+/g, '\n');
+    return { problems: ok ? [] : [mode + '与原稿不一致，可能被截断或换行丢失'], notes:[] };
+  }
+  if (T.checkOnly) {
+    // 发布前只读复核。页面异步过滤或同标题稿件发生变化后，不覆盖用户修改。
+    const result = verify();
+    if (!title || readText(title).trim() !== T.title.trim()) result.problems.push('标题与原稿不一致');
+    return { verified:!result.problems.length, reason:result.problems.join('，') };
+  }
+  // 一些平台在事件结束后才异步过滤 HTML。首次读回通过后，再等标题写入和页面更新并复核。
+  let result;
+  for (let i = 0; i < (T.rich ? 14 : 3); i++) {
+    await wait(i < 2 ? 180 : 350);
+    result = verify();
+    if (!result.problems.length) break;
+  }
+  if (result.problems.length) return fail(result.problems.join('，'));
+  const writeTitle = !!(title && T.title);
+  if (writeTitle) {
+    if (!title.isConnected) return fail('标题框已变化，未写入标题');
+    try { writeText(title, T.title); }
+    catch (e) { return fail(e.message || '无法核对标题框，已停止写入'); }
+  }
+  await wait(500);
+  result = verify();
+  if (result.problems.length) return fail(result.problems.join('，'));
+  if (writeTitle && (!title.isConnected || readText(title).trim() !== T.title.trim())) return fail('标题回读与原稿不一致');
+  if (writeTitle) detail.push('标题已核对');
+  detail.push('正文已核对（' + [mode, ...result.notes].join('，') + '）');
+  return { filled:writeTitle ? 2 : 1, bodyWritten:true, titleWritten:writeTitle, detail, url:location.href };
+}
+
+function fillExpr(task, rule) { return editorExpr(task, rule, false); }
+function readbackExpr(task, rule) { return editorExpr(task, rule, true); }
+function editorExpr(task, rule, checkOnly) {
+  const draft = task.delivery === 'draft' && !checkOnly;
+  const guard = draft ? require('./draft_guard').checkEmpty.toString() : 'null';
+  const data = {
+    checkOnly, platform:task.platform || '', title:task.title || '', body:task.body || '', html:task.bodyHtml || '',
+    requireTitle:(draft || !!task.title) && pBy(task.platform)?.kind === 'article', rich:!!task.rich, markdown:!!task.markdown
+  };
+  return '(async function(){var T=' + JSON.stringify(data) + ';var R=' + JSON.stringify(rule || {}) +
+    ';return (' + fillInEditor.toString() + ')(T,R,(' + findEditors.toString() + '),(' + inspectContent.toString() + '),(' + guard + '));})()';
+}
+
+/* 注入：进入点选校准模式。点一下页面元素，生成尽量短且唯一的 CSS 选择器。 */
+function pickStartExpr(field) {
+  var label = field === 'title' ? '标题输入框'
+    : field === 'publish' ? '发布按钮（校准只记录位置，不会真的发布）'
+    : field === 'cover' ? '封面图上传控件（<input type="file"> 或其外层区域）'
+    : '正文输入框';
+  return '(function(){' +
+    'if(window.__glPickActive)return "already";' +
+    'window.__glPickActive=true;window.__glPickResult=null;' +
+    'function esc(s){return window.CSS&&CSS.escape?CSS.escape(s):s.replace(/[^a-zA-Z0-9_-]/g,"");}' +
+    'function path(el){' +
+    ' var out=[],cur=el,n=0;' +
+    ' while(cur&&cur.nodeType===1&&n<7){' +
+    '  var s=cur.tagName.toLowerCase();' +
+    '  if(cur.id){out.unshift("#"+esc(cur.id));break;}' +
+    '  var cls=(typeof cur.className==="string"?cur.className:"").trim().split(/\\s+/).filter(function(c){return c&&!/^[0-9]/.test(c)&&c.length<40;}).slice(0,2);' +
+    '  if(cls.length)s+="."+cls.map(esc).join(".");' +
+    '  var ph=cur.getAttribute("placeholder");if(ph){s+="[placeholder*="+JSON.stringify(ph.slice(0,18))+"]";}' +
+    '  var par=cur.parentElement;' +
+    '  if(par){var same=Array.prototype.filter.call(par.children,function(c){return c.tagName===cur.tagName;});if(same.length>1)s+=":nth-of-type("+(same.indexOf(cur)+1)+")";}' +
+    '  out.unshift(s);cur=par;n++;' +
+    ' }' +
+    ' return out.join(" > ");' +
+    '}' +
+    'function onClick(e){' +
+    ' e.preventDefault();e.stopPropagation();' +
+    ' var el=e.target;' +
+    ' if(' + JSON.stringify(field) + '==="cover"&&!(el.tagName==="INPUT"&&el.type==="file")){' +
+    '  var fi=(el.querySelector&&el.querySelector("input[type=file]"))||(el.parentElement&&el.parentElement.querySelector("input[type=file]"));' +
+    '  if(fi)el=fi;' +
+    ' }' +
+    ' var sel=path(el);' +
+    ' try{if(document.querySelectorAll(sel).length>1)sel=path(el.parentElement||el)+" > "+el.tagName.toLowerCase();}catch(x){}' +
+    ' window.__glPickResult={selector:sel,tag:el.tagName.toLowerCase(),text:(el.innerText||el.value||"").trim().slice(0,60),field:' + JSON.stringify(field) + '};' +
+    ' window.__glPickActive=false;document.removeEventListener("click",onClick,true);' +
+    ' var b=document.getElementById("__gl_banner");if(b)b.remove();' +
+    '}' +
+    'document.addEventListener("click",onClick,true);' +
+    'var b=document.createElement("div");b.id="__gl_banner";' +
+    'b.style.cssText="position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#0f7a5a;color:#fff;padding:10px 16px;font:14px/1.5 sans-serif;text-align:center;box-shadow:0 2px 12px rgba(0,0,0,.2)";' +
+    'b.textContent=' + JSON.stringify('稿流校准：请点击页面上的【' + label + '】，点完回到工作台即可') + ';' +
+    'document.body.appendChild(b);' +
+    'return "started";' +
+    '})()';
+}
+
+const PICK_READ = '(function(){return window.__glPickResult||null;})()';
+const PICK_CANCEL = '(function(){window.__glPickActive=false;var b=document.getElementById("__gl_banner");if(b)b.remove();return true;})()';
+
+/* 一键发布：发布前先核对编辑器里的标题确实是这一稿，避免把 A 稿发到 B 平台。 */
+function precheckExpr(rule, expectedTitle) {
+  return '(function(){' +
+    'var R=' + JSON.stringify(rule || {}) + ',T=' + JSON.stringify(String(expectedTitle || '').trim()) + ';' +
+    'function first(ss){for(var i=0;i<(ss||[]).length;i++){try{var list=document.querySelectorAll(ss[i]);for(var j=0;j<list.length;j++){var e=list[j];var rc=e.getBoundingClientRect();if(rc.width>8&&rc.height>8)return e;}}catch(x){}}return null;}' +
+    'var e=first(R.editorTitle);' +
+    'if(!e)return {found:false,match:false,title:""};' +
+    'var v=String(e.value!==undefined?e.value:(e.innerText||"")).trim();' +
+    'return {found:true,title:v.slice(0,120),match:!!T&&v===T};' +
+    '})()';
+}
+
+/* 按校准好的选择器点一步按钮。disabled 的按钮绝不硬点。 */
+function clickExpr(selector) {
+  return '(function(){' +
+    'var s=' + JSON.stringify(String(selector || '')) + ',e=null;' +
+    'try{e=document.querySelector(s);}catch(x){return {found:false,error:"选择器无效"};}' +
+    'if(!e)return {found:false,text:""};' +
+    'var cls=typeof e.className==="string"?e.className:"";' +
+    'if(e.disabled||e.getAttribute("aria-disabled")==="true"||/(^|\\s)(disabled|is-disabled)(\\s|$)/.test(cls))' +
+    ' return {found:true,disabled:true,text:(e.innerText||e.value||"").trim().slice(0,40)};' +
+    'var t=(e.innerText||e.value||"").trim().slice(0,40);' +
+    'try{e.scrollIntoView({block:"center"});e.click();return {found:true,clicked:true,text:t};}' +
+    'catch(x){return {found:true,clicked:false,text:t,error:String(x&&x.message||x)};}' +
+    '})()';
+}
+
+/* 发布前采集基线，审核中、提交成功和通用操作提示都不足以证明发布成功。 */
+const PAGE_BASELINE_EXPR = '(function(){' +
+  'var txt=(document.body?document.body.innerText:"").replace(/\\s+/g," ");' +
+  'var okWords=["发布成功","发表成功","发表完成"];' +
+  'var badWords=["发布失败","发表失败","不能为空","请填写","字数不足","违规","敏感词","请勿重复"];' +
+  'return {' +
+  ' demoPublished:!!window.__glDemoPublished,' +
+  ' okSeen:okWords.filter(function(w){return txt.indexOf(w)>=0;}),' +
+  ' badSeen:badWords.filter(function(w){return txt.indexOf(w)>=0;})' +
+  '};' +
+  '})()';
+
+/* 发布后读回页面信号：跳转到新页也要求新增明确成功文案。
+   没有明确新增成功信号时一律判「待核对」，绝不假装发布成功。 */
+function pageStateExpr(beforeUrl, baseline) {
+  return '(function(){' +
+    'var B=' + JSON.stringify(String(beforeUrl || '')) + ';' +
+    'var BASE=' + JSON.stringify(baseline || { okSeen: [], badSeen: [] }) + ';' +
+    'var txt=(document.body?document.body.innerText:"").replace(/\\s+/g," ");' +
+    'var urlChanged=location.href!==B;' +
+    'var okWords=["发布成功","发表成功","发表完成"];' +
+    'var badWords=["发布失败","发表失败","不能为空","请填写","字数不足","违规","敏感词","请勿重复"];' +
+    'var okHit="",badHit="";' +
+    'for(var i=0;i<okWords.length;i++){var w=okWords[i];if(txt.indexOf(w)>=0&&BASE.okSeen.indexOf(w)<0){okHit=w;break;}}' +
+    'for(var j=0;j<badWords.length;j++){var bw=badWords[j];if(txt.indexOf(bw)>=0&&(urlChanged||BASE.badSeen.indexOf(bw)<0)){badHit=bw;break;}}' +
+    'var ed=document.querySelector("#editor,#ueditor_0,.ql-editor,.ProseMirror,.public-DraftEditor-content,[contenteditable=true]");' +
+    'return {url:location.href,urlChanged:urlChanged,' +
+    'successText:okHit,errorText:badHit,' +
+    'demoPublished:location.hostname==="127.0.0.1"&&location.pathname==="/__demo"&&!BASE.demoPublished&&!!window.__glDemoPublished,editorCleared:!!ed&&(ed.innerText||ed.value||"").trim().length===0};' +
+    '})()';
+}
+
+module.exports = { PLATFORMS, pBy, matchPlatform, scrapeExpr, findEditors, editorCheckExpr, fillExpr, readbackExpr, pickStartExpr, PICK_READ, PICK_CANCEL, precheckExpr, clickExpr, PAGE_BASELINE_EXPR, pageStateExpr };

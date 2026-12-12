@@ -1,0 +1,20 @@
+# 白名单仅允许镜像需要的脚本和界面
+**
+!Dockerfile
+!docker-entrypoint.sh
+!app.js
+!auth.js
+!auth-cli.js
+!remote.js
+!account.js
+!login.html
+!drafts.js
+!draft_guard.js
+!storage.js
+!ai.js
+!style_cloner.js
+!cdp.js
+!platform.js
+!formatter.js
+!importer.js
+!index.html

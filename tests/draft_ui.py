@@ -1,0 +1,166 @@
+"""Local Chrome smoke test for draft handoff. Run python3 tests/draft_ui.py."""
+import json
+from unittest.mock import patch
+from urllib.parse import urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+from browser_smoke import click, goto, isolated
+
+
+DEFAULTS = ('wechat', 'zhihu', 'toutiao', 'baijiahao', 'smzdm', 'xiaoheihe', 'yidian')
+DYNAMIC = ('weibo', 'xiaohongshu', 'bili_dynamic', 'juejin_pins')
+MODES = dict(wechat='draft', toutiao='draft', zhihu='fill', weibo='fill')
+
+
+def run(url, data):
+    # Use the isolated server for the app and its settings. No platform sessions or writes.
+    errors, starts, focused, changes, dialogs = [], [], [], [], []
+    tasks = []
+    job = dict(id='draft-ui', status='running', done=0, items=[])
+
+    def route(r):
+        req = r.request
+        if req.url.startswith(url+'/remote/vnc.html?'):
+            return r.fulfill(content_type='text/html', body='<p>模拟远程浏览器</p>')
+        if not req.url.startswith(url + '/'):
+            return r.abort()
+        path = urlsplit(req.url).path
+        if path == '/api/accounts/check':
+            return r.fulfill(json=dict(ok=True, accounts={}))
+        if path == '/api/tasks/start':
+            incoming = req.post_data_json['tasks']
+            starts.append(incoming)
+            tasks[:] = [dict(t) for t in incoming]
+            job.update(total=len(tasks), items=[
+                dict(id=t['id'], platform=t['platform'], delivery=t['delivery'], state='queued')
+                for t in tasks
+            ])
+            return r.fulfill(json=dict(ok=True, jobId=job['id'], job=job))
+        if path == '/api/push-progress':
+            for t, item in zip(tasks, job['items']):
+                status, note = {
+                    'wechat': ('draft_saved', '平台已确认保存'),
+                    'toutiao': ('draft_unknown', '未收到保存回执，请核对草稿箱'),
+                }.get(t['platform'], ('filled', '已写入编辑器'))
+                t.update(status=status, note=note, filledAt=t['createdAt'])
+                ok = status != 'draft_unknown'
+                item.update(state='done' if ok else 'failed', outcome=status, detail=note, ok=ok)
+            job.update(status='done', done=len(tasks), okCount=sum(i['ok'] for i in job['items']))
+            return r.fulfill(json=dict(ok=True, job=job, tasks=tasks, tasksRevision='mock'))
+        if path == '/api/tasks' and req.method == 'GET':
+            return r.fulfill(json=dict(ok=True, tasks=tasks, tasksRevision='mock'))
+        if path == '/api/task-focus':
+            focused.append(req.post_data_json)
+            if any(t['id'] == focused[-1]['id'] and t['platform'] == 'toutiao' for t in tasks):
+                return r.fulfill(status=409, json=dict(ok=False, error='原标签页已关闭'))
+            return r.fulfill(json=dict(ok=True))
+        if path == '/api/task-status':
+            body = req.post_data_json
+            changes.append(body)
+            task = next(t for t in tasks if t['id'] == body['id'])
+            if body['status'] == 'done':
+                task.update(previousStatus=task['status'], status='done')
+            elif body['status'] == 'undo':
+                task['status'] = task.pop('previousStatus')
+            return r.fulfill(json=dict(ok=True, tasks=tasks))
+        if path.startswith(('/api/publish', '/api/open', '/api/tasks', '/api/fill')):
+            errors.append('unexpected request ' + path)
+            return r.abort()
+        return r.continue_()
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel='chrome', headless=True)
+        context = browser.new_context(viewport={'width': 1440, 'height': 900}, service_workers='block')
+        context.route('**/*', route)
+        page = context.new_page()
+        page.set_default_timeout(5000)
+        page.on('pageerror', lambda e: errors.append(str(e)))
+        page.on('dialog', lambda d: (dialogs.append(d.message), d.accept()))
+        page.goto(url)
+        page.wait_for_function('revision && PLATFORMS.length && conn.ok')
+        goto(page, 'workbench')
+        for key in DEFAULTS:
+            expect(page.locator(f'select[data-delivery="{key}"]')).to_have_value('draft')
+        for key in DYNAMIC:
+            row = page.locator(f'[data-wb-site="{key}"]')
+            expect(row.locator('select')).to_have_count(0)
+            expect(row).to_contain_text('仅填入')
+        zhihu = page.locator('select[data-delivery="zhihu"]')
+        zhihu.select_option('fill')
+        page.wait_for_function("state.settings.deliveryModes?.zhihu === 'fill' && !unsaved")
+        assert json.loads((data / 'store.json').read_text())['settings']['deliveryModes']['zhihu'] == 'fill'
+        page.reload()
+        page.wait_for_function('revision && conn.ok')
+        goto(page, 'workbench')
+        expect(zhihu).to_have_value('fill')
+        print('OK 七个平台默认存草稿，动态仅填入，知乎单独改为仅填入后刷新保留')
+
+        page.locator('#wbChkAll').check()
+        page.locator('#wbChkAll').uncheck()
+        for key in MODES:
+            page.locator(f'[data-act="channel-pick"][data-k="{key}"]').click()
+        expect(page.locator('#wbDeliveryNote')).to_contain_text('2 个存草稿 · 2 个仅填入 · 不自动发布')
+        page.fill('#wbTitle', '手动发布测试')
+        page.fill('#wbRaw', '这是在本机临时服务生成的测试稿。')
+        page.locator('#btnWbPush').click()
+        receipt = page.locator('#pushResultBody')
+        expect(receipt).to_contain_text('1 个已存草稿 · 1 个待核对 · 2 个仅填入')
+        page.wait_for_function('!isPushing')
+        assert len(starts) == 1 and len(starts[0]) == len(MODES), starts
+        assert {t['platform']: t['delivery'] for t in starts[0]} == MODES
+        ids = {t['platform']: t['id'] for t in tasks}
+        for key, label in [('wechat', '去手动发布'), ('toutiao', '去核对'),
+                           ('zhihu', '查看编辑器'), ('weibo', '查看编辑器')]:
+            action = receipt.locator(f'[data-act="task-open"][data-id="{ids[key]}"]')
+            expect(action).to_be_visible()
+            expect(action).to_contain_text(label)
+        receipt.locator(f'[data-act="task-open"][data-id="{ids["wechat"]}"]').click()
+        expect(page.locator('#vncSub')).to_contain_text('已切回原标签')
+        expect(page.locator('#vncSub')).to_contain_text('手动发布测试')
+        click(page, 'vnc-close')
+        assert focused == [{'id': ids['wechat']}]
+        print('OK 混合推送、四站回执、按任务打开微信原标签')
+
+        click(page, 'pushres-dispatch')
+        ledger = page.locator('.ledger')
+
+        def filter_rows(label, total):
+            ledger.locator('[data-act="dispatch-filter"]').filter(has_text=label).click()
+            expect(ledger.locator('tbody tr')).to_have_count(total)
+
+        filter_rows('已填入', 2)
+        filter_rows('待核对', 1)
+        expect(ledger.locator('tbody')).to_contain_text('今日头条')
+        expect(ledger.locator('[data-act="task-retry"]')).to_have_count(0)
+        ledger.locator('[data-act="task-open"]').click()
+        expect(page.locator('#vncSub')).to_contain_text('草稿箱按标题查找')
+        expect(page.locator('#vncSub')).to_contain_text('请勿重复推送')
+        click(page, 'vnc-close')
+        assert focused[-1] == {'id': ids['toutiao']}
+        filter_rows('待我发布', 1)
+        expect(ledger.locator('tbody')).to_contain_text('微信公众号')
+        expect(ledger.locator('[data-act="task-retry"]')).to_have_count(0)
+        ledger.locator('[data-act="task-done"]').click()
+        expect(ledger.locator('tbody tr')).to_have_count(0)
+        assert len(dialogs) == 1 and '手动发布' in dialogs[0], dialogs
+        filter_rows('已发布', 1)
+        ledger.locator('[data-act="task-done"]').filter(has_text='撤销标记').click()
+        expect(ledger.locator('tbody tr')).to_have_count(0)
+        filter_rows('待我发布', 1)
+        expect(ledger.locator('tbody')).to_contain_text('微信公众号')
+        assert changes == [{'id': ids['wechat'], 'status': s} for s in ('done', 'undo')]
+        goto(page, 'workbench')
+        expect(page.locator('#wbInbox')).to_contain_text('1 篇待我发布')
+        expect(page.locator('#wbInbox')).to_contain_text('1 篇需核对保存结果')
+        click(page, 'draft-inbox')
+        expect(ledger.locator('tbody tr')).to_have_count(2)
+        for name in ('微信公众号', '今日头条'):
+            expect(ledger.locator('tbody')).to_contain_text(name)
+        assert len(starts) == 1 and not errors, errors
+        print('OK 台账筛选、原标签关闭提示、标记已发与撤销、草稿入口，未发布或重复推送')
+        browser.close()
+
+
+if __name__ == '__main__':
+    with patch.dict('os.environ', VNC_PORT='6080'):
+        isolated(run)

@@ -1,0 +1,55 @@
+'use strict';
+
+/* 写平台草稿只接受空编辑器。该函数还会随 fillExpr 序列化到编辑页中，
+   因此不引用 Node 变量，不读取、返回或比较原稿标题的具体内容。 */
+function checkEmpty(fields, titleOnly = false) {
+  const unknown = { empty:false, reason:'无法确认编辑器为空，请切换到空白编辑页再试' };
+  const blank = value => typeof value === 'string' && !/[^\s\u200b\u200c\u200d\u2060\ufeff]/.test(value);
+
+  function isEmpty(el) {
+    if (!el.isConnected || el.readOnly || el.matches(':disabled') ||
+        el.closest('[inert],[aria-hidden=true],[aria-disabled=true],[aria-readonly=true],[aria-busy=true]')) return false;
+    if (el.CodeMirror) {
+      return !el.CodeMirror.getOption?.('readOnly') && blank(el.CodeMirror.getValue());
+    }
+    if (el.matches('input,textarea')) return blank(el.value);
+    if (!el.isContentEditable || el.shadowRoot) return false;
+
+    // 看完整 DOM，不能只用 innerText。折叠内容、无文字配图、嵌入卡片也属于原稿。
+    // 放行常见编辑器的空段落与光标节点。可编辑的“请输入正文”仍视作用户内容。
+    const doc = el.ownerDocument;
+    const walker = doc.createTreeWalker(el, 5); // SHOW_ELEMENT | SHOW_TEXT
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (node.nodeType === 3) {
+        if (blank(node.nodeValue)) continue;
+        if (node.parentElement.matches('.syl-placeholder.ProseMirror-widget[contenteditable="false"]')) continue;
+        return false;
+      }
+      if (node.matches('.syl-placeholder.ProseMirror-widget[contenteditable="false"]')) continue;
+      if (node.matches('img.ProseMirror-separator:not([src],[srcset],[data-src],[data-original])') && !node.alt) continue;
+      if (!node.isContentEditable || node.shadowRoot || node.style.backgroundImage ||
+          !node.matches('p,div,span,br,section,b,strong,i,em,u,font,mark,s,small,sub,sup,h1,h2,h3,h4,h5,h6,blockquote')) return false;
+    }
+    return true;
+  }
+
+  try {
+    const { error, title, body } = fields;
+    if (error) return { empty:false, reason:error };
+    if (!body || (titleOnly && !title)) return unknown;
+    if (title && !isEmpty(title)) return { empty:false, reason:'平台标题框已有内容或状态不明，已停止以免覆盖原稿' };
+    if (!titleOnly && !isEmpty(body)) return { empty:false, reason:'平台正文已有内容或状态不明，已停止以免覆盖原稿' };
+    return { empty:true };
+  } catch (_) { return unknown; }
+}
+
+// 使用与写入、回读相同的可见控件及 iframe 定位规则，不能把未找到编辑器当作空稿。
+function guardExpr(task, rule) {
+  const { findEditors, pBy } = require('./platform');
+  const requireTitle = pBy(task.platform)?.kind === 'article';
+  return '(function(){try{return (' + checkEmpty.toString() + ')((' + findEditors.toString() +
+    ')(' + JSON.stringify(rule || {}) + ',' + requireTitle + ',' + !!task.rich + ',true));}' +
+    'catch(_){return {empty:false,reason:"无法读取平台编辑器，请手动核对"};}})()';
+}
+
+module.exports = { guardExpr, checkEmpty };

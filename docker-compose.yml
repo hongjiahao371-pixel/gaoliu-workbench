@@ -1,0 +1,21 @@
+services:
+  gaoliu:
+    build: .
+    image: gaoliu-workbench:latest
+    container_name: gaoliu
+    restart: unless-stopped
+    network_mode: bridge
+    shm_size: "1gb"
+    ports:
+      - "8790:8787"   # 稿流自媒体工作台
+      # 远程浏览器经工作台会话访问，不单独映射端口。
+    environment:
+      - TZ=Asia/Shanghai
+      - HOST=0.0.0.0
+      - PORT=8787
+      - DOCKER_MODE=1
+      - VNC_PORT=6080
+      # 可选的远程桌面第二层密码。管理员账号请使用容器内 auth-cli.js 初始化。
+      - VNC_PASSWORD=
+    volumes:
+      - ./data:/app/data
