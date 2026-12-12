@@ -42,6 +42,18 @@ docker compose -f docker-compose.yml -f compose.ghcr.yaml up -d --no-build --pul
 
 指定版本时，在拉取和启动前执行例如 `export GAOLIU_TAG=2.5.1`，恢复跟随最新版本时执行 `unset GAOLIU_TAG`。只有全新数据目录才需要执行上面的管理员初始化步骤。
 
+### NAS 下载中断时离线导入
+
+如果 NAS 直连 GHCR 多次出现 `unexpected EOF`，可在 `main` 最新一次发布成功后，从 [手动导出 NAS 离线镜像](https://github.com/hongjiahao371-pixel/gaoliu-workbench/actions/workflows/offline-image.yml) 页面选择 Run workflow。导出任务会核对已发布镜像的来源和提交，不重新构建。私有仓库中的 `gaoliu-linux-amd64` 下载包保留一天。下载并解压到 NAS 的独立目录，在该目录运行以下命令。
+
+```sh
+sha256sum -c SHA256SUMS &&
+docker load -i gaoliu.tar.gz &&
+test "$(docker image inspect ghcr.io/hongjiahao371-pixel/gaoliu-workbench:latest --format '{{.Id}}')" = "$(cut -d ' ' -f 1 image-id.txt)"
+```
+
+校验通过后，回到原项目目录。如需切换版本，请先保存和备份，再使用上面的两个 Compose 文件执行带 `--no-build --pull never` 的启动命令。导入只更新本机镜像，运行中的容器保持原样。镜像含有私有代码，传输完成后请妥善保管或删除离线包。
+
 ## 从原稿到平台草稿
 
 1. 在「发布工作台」上传 DOCX、Markdown 或 TXT，也可以粘贴图文。核对标题和章节层级。首行识别不准时，可点击「首行作标题」。导入出现缺图提示时，先补齐配图。

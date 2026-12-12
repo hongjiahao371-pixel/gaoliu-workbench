@@ -1,0 +1,49 @@
+name: 手动导出 NAS 离线镜像
+
+on:
+  workflow_dispatch:
+
+permissions:
+  packages: read
+
+jobs:
+  export:
+    if: github.ref == 'refs/heads/main' && github.event.repository.private && github.repository == 'hongjiahao371-pixel/gaoliu-workbench'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      IMAGE: ghcr.io/hongjiahao371-pixel/gaoliu-workbench
+    steps:
+      - name: 验证已发布镜像的来源和提交
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DOCKER_CONFIG: ${{ runner.temp }}/gaoliu-export
+        run: |
+          set -euo pipefail
+          mkdir -m 700 -p "$DOCKER_CONFIG"
+          trap 'rm -f "$DOCKER_CONFIG/config.json"' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker pull --platform linux/amd64 "$IMAGE:latest"
+          docker image inspect "$IMAGE:latest" | jq -e --arg source "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --arg rev "$GITHUB_SHA" '
+            .[0] | .Architecture == "amd64" and .Os == "linux" and
+            .Config.Labels["org.opencontainers.image.source"] == $source and
+            .Config.Labels["org.opencontainers.image.revision"] == $rev'
+          docker image inspect "$IMAGE:latest" --format '{{.Id}} {{index .RepoDigests 0}}' | tee image-id.txt
+
+      - name: 打包镜像和校验文件
+        run: |
+          set -euo pipefail
+          docker save "$IMAGE:latest" | gzip -1 > gaoliu.tar.gz
+          sha256sum gaoliu.tar.gz image-id.txt | tee SHA256SUMS
+
+      - name: 保存到私有仓库一天
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gaoliu-linux-amd64
+          path: |
+            gaoliu.tar.gz
+            SHA256SUMS
+            image-id.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
