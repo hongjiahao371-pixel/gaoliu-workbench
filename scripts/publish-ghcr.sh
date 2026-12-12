@@ -28,8 +28,13 @@ check_package() {
   code=$(curl -sS --retry 2 --max-time 20 --output "$RUNNER_TEMP/package.json" -w '%{http_code}' \
     -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "$package_url")
   if [[ $code == 404 && $1 == before ]]; then return 0; fi
+  if [[ $code == 200 ]]; then
+    jq -c '{name,visibility,owner:.owner.login,repository:.repository.full_name}' "$RUNNER_TEMP/package.json"
+  fi
   if [[ $code != 200 ]] || ! jq -e --arg repo "$GITHUB_REPOSITORY" \
-    '.visibility == "private" and .repository.full_name == $repo' "$RUNNER_TEMP/package.json" >/dev/null; then
+    '.visibility == "private" and .package_type == "container" and
+     ((.owner.login + "/" + .name) | ascii_downcase) == $repo and
+     (.repository == null or (.repository.full_name | ascii_downcase) == $repo)' "$RUNNER_TEMP/package.json" >/dev/null; then
     echo "无法确认软件包为本仓库的私有镜像 (HTTP $code)。" >&2
     return 1
   fi
@@ -51,10 +56,15 @@ for n in {1..6}; do
   if [[ $n == 6 ]]; then exit 1; fi
   sleep 5
 done
-echo "已确认软件包为私有，并与 $GITHUB_REPOSITORY 关联。"
+echo "已确认 $IMAGE 是私有容器包。"
+docker pull "$IMAGE@$digest"
+[[ $(docker image inspect "$IMAGE@$digest" -f '{{index .Config.Labels "org.opencontainers.image.source"}}') == "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" ]] || stop "镜像来源不符"
+[[ $(docker image inspect "$IMAGE@$digest" -f '{{.Id}}') == "$(docker image inspect "$CANDIDATE" -f '{{.Id}}')" ]] || stop "远端镜像与测试镜像不一致"
 check_head
 publish_tag "$VERSION"
 publish_tag latest
 echo "GHCR_DIGEST=$digest"
+echo "digest=$digest" >> "$GITHUB_OUTPUT"
+echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 printf '### 稿流工作台 %s\n\n`%s` · linux/amd64 · private\n\n`%s` · `%s` · `latest`\n\n`%s@%s`\n' \
   "$VERSION" "$IMAGE" "$VERSION" "$commit_tag" "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"

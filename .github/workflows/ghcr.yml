@@ -18,6 +18,9 @@ jobs:
     if: github.ref == 'refs/heads/main' && github.event.repository.private && github.repository == 'hongjiahao371-pixel/gaoliu-workbench'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      digest: ${{ steps.release.outputs.digest }}
+      version: ${{ steps.release.outputs.version }}
     env:
       IMAGE: ghcr.io/hongjiahao371-pixel/gaoliu-workbench
     steps:
@@ -49,7 +52,36 @@ jobs:
         run: ./tests/docker-smoke.sh "$CANDIDATE"
 
       - name: 发布私有镜像并核对摘要
+        id: release
         env:
           GH_TOKEN: ${{ github.token }}
           DOCKER_CONFIG: ${{ runner.temp }}/gaoliu-registry
         run: bash scripts/publish-ghcr.sh
+
+  verify:
+    needs: publish
+    if: needs.publish.outputs.digest != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: read
+    timeout-minutes: 10
+    env:
+      IMAGE: ghcr.io/hongjiahao371-pixel/gaoliu-workbench
+      DIGEST: ${{ needs.publish.outputs.digest }}
+      VERSION: ${{ needs.publish.outputs.version }}
+    steps:
+      - name: 在独立机器上只读拉取并检查三个标签
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DOCKER_CONFIG: ${{ runner.temp }}/gaoliu-verify
+        run: |
+          set -euo pipefail
+          mkdir -m 700 -p "$DOCKER_CONFIG"
+          trap 'rm -f "$DOCKER_CONFIG/config.json"' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          for tag in "sha-${GITHUB_SHA:0:12}" "$VERSION" latest; do
+            docker pull "$IMAGE:$tag"
+            docker inspect --type image "$IMAGE:$tag" --format '{{json .RepoDigests}}' | jq -e --arg ref "$IMAGE@$DIGEST" 'index($ref) != null'
+            test "$(docker image inspect "$IMAGE:$tag" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$GITHUB_SHA"
+          done
+          echo "三个标签均指向 $IMAGE@$DIGEST"
