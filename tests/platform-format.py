@@ -132,6 +132,39 @@ def run():
               task={**article,"bodyHtml":'<section><span>01</span><h2>章节标题</h2></section><p>正文</p>'})
         check("表格结构被剥离",accept+"el.querySelector('table').outerHTML='<p>列一</p><p>列二</p>'",
               task={**article,"bodyHtml":'<table><tr><td>列一</td><td>列二</td></tr></table>'},expected="表格")
+        blank='<input id="title"><div id="editor" contenteditable="true"></div>'
+        img='<img src="https://example.invalid/test.gif">'
+        cards={
+            "toutiao":'<div contenteditable="false"><div class="pgc-img-wrapper">'+img+
+                '<div class="editor-image-menu"><a class="editor-image-menu-item">编辑</a><a class="editor-image-menu-item">搜图</a></div></div>'
+                '<div class="pgc-img-caption-wrapper"><pre class="caption-textarea-pre"></pre></div></div>',
+            "smzdm":'<div contenteditable="false"><div class="image-view__body">'+img+
+                '</div><div class="img-desc"><span class="desc-counter">3/100</span></div></div>',
+            "zhihu":'<figure class="Editable-styled" contenteditable="false"><img class="Image" src="https://example.invalid/test.gif">'
+                '<figcaption class="Image-caption is-placeholder">添加图片注释，不超过 140 字（可选）</figcaption></figure>',
+        }
+        for platform, card in cards.items():
+            task={**article,"platform":platform,"delivery":"draft","bodyHtml":"<p>甲</p>"+img+"<p>乙</p>"}
+            handler=accept+'el.querySelector("img").outerHTML='+json.dumps(card)+';'
+            check(platform+" 排除配图提示",handler,task=task,html=blank,paste_count=1)
+            read=node("console.log(JSON.stringify(P.readbackExpr(input, "+json.dumps(rule)+")))",task)
+            assert page.evaluate(read)["verified"]
+            page.evaluate("editor.querySelector('[contenteditable=false]').append('真实说明')")
+            assert "不一致" in page.evaluate(read)["reason"]
+            page.evaluate("editor.querySelector('img').remove()")
+            assert "有效配图" in page.evaluate(read)["reason"]
+        for platform in ["toutiao","xiaoheihe"]:
+            task={**article,"platform":platform,"delivery":"draft","bodyHtml":'<p style="color:red">段落</p><pre>if a:\n    run()\n\nend</pre>'}
+            check(platform+" 保留代码换行缩进",accept+"el.firstChild.removeAttribute('style')",task=task,html=blank)
+            read=node("console.log(JSON.stringify(P.readbackExpr(input, "+json.dumps(rule)+")))",task)
+            result=page.evaluate(read)
+            assert result["verified"] and '代码块转为' in result["layoutWarning"] and '样式' in result["layoutWarning"],result
+            page.evaluate("editor.lastChild.innerHTML=editor.lastChild.innerHTML.replaceAll('&nbsp;', '')")
+            assert "代码块" in page.evaluate(read)["reason"]
+            check(platform+" 不放行正文漏字",accept+"el.firstChild.textContent='段'",task=task,html=blank,expected="不一致")
+        nested={**article,"platform":"zhihu","delivery":"draft","bodyHtml":"<pre>  x</pre>"}
+        check("知乎嵌套代码块只计一次",accept+"el.firstChild.innerHTML='<pre>  x</pre>'",task=nested,html=blank)
+        check("知乎嵌套代码仍校验空白",accept+"el.firstChild.innerHTML='<pre>x</pre>'",task=nested,html=blank,expected="代码块")
         check("代码缩进丢失",accept+"el.querySelector('pre').textContent='return'",
               task={**article,"bodyHtml":'<pre>   return</pre>'},expected="代码块")
         tasks = node("""

@@ -319,3 +319,13 @@ test('原标签在聚焦前恢复旧稿时，上传图片和写入前即停止',
   assert.deepEqual(actions(),['guard','guard']);
   assert.equal(disk()[0].status,'pending');
 });
+
+test('草稿需有平台回执才标记保存，同时保留最终排版提示', async t => {
+  const { api, editor, disk, actions } = await start(t);
+  editor.readbacks = [{ verified:true }, { verified:true, layoutWarning:'加粗保留 2/3' }];
+  await api('tasks', { tasks:[sample()] });
+  assert.equal(disk()[0].status, 'draft_saved');
+  assert.match(disk()[0].note, /^排版待核对，加粗保留 2\/3/);
+  assert.equal(actions().filter(a => a === 'save').length, 1);
+  await api('publish', { id:'a', confirm:true }, 409);
+});

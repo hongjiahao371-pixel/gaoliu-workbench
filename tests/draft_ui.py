@@ -106,6 +106,8 @@ def run(url, data):
         receipt = page.locator('#pushResultBody')
         expect(receipt).to_contain_text('1 个已存草稿 · 1 个待核对 · 2 个仅填入')
         page.wait_for_function('!isPushing')
+        assert "已存草稿 · 排版待核对" in page.evaluate(
+            "()=>statusPill({status:'draft_saved',note:'排版待核对，加粗保留 2/3'})")
         assert len(starts) == 1 and len(starts[0]) == len(MODES), starts
         assert {t['platform']: t['delivery'] for t in starts[0]} == MODES
         ids = {t['platform']: t['id'] for t in tasks}
@@ -156,6 +158,8 @@ def run(url, data):
         expect(ledger.locator('tbody tr')).to_have_count(2)
         for name in ('微信公众号', '今日头条'):
             expect(ledger.locator('tbody')).to_contain_text(name)
+        assert "已存草稿 · 排版待核对" in page.evaluate(
+            "()=>statusPill({status:'draft_saved',note:'排版待核对，加粗保留 2/3'})")
         assert len(starts) == 1 and not errors, errors
         print('OK 台账筛选、原标签关闭提示、标记已发与撤销、草稿入口，未发布或重复推送')
         browser.close()

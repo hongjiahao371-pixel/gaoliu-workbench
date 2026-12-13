@@ -455,6 +455,20 @@ function inspectContent(root, expected, platform, isHint) {
   const properties = Object.keys(typography);
   const visual = properties.concat(['backgroundColor','textAlign','borderLeftColor','marginTop','paddingLeft','fontFamily']);
   let images = 0, broken = 0, pending = 0;
+  const codeStarts = [], paragraphs = new Map();
+  // 仅回读时排除已知配图控件。不能跳过整个卡片，真实图片、说明和未知文字仍要核对。
+  function imageControl(el) {
+    if (platform === 'toutiao' && el.matches('a.editor-image-menu-item') &&
+        /^(编辑|搜图)$/.test(el.textContent.trim()) && !el.children.length)
+      return !!el.closest('.editor-image-menu')?.closest('div[contenteditable=false]')?.querySelector('.pgc-img-wrapper img');
+    if (platform === 'smzdm' && el.matches('span.desc-counter') && !el.children.length &&
+        /^(?:[0-9]{1,2}|100)\/100$/.test(el.textContent.trim()))
+      return !!el.closest('.img-desc')?.closest('div[contenteditable=false]')?.querySelector('.image-view__body img');
+    if (platform === 'zhihu' && el.matches('figcaption.Image-caption.is-placeholder') &&
+        !el.children.length && el.textContent.trim() === '添加图片注释，不超过 140 字（可选）')
+      return !!el.closest('figure.Editable-styled[contenteditable=false]')?.querySelector('img.Image');
+    return false;
+  }
   function visit(el, inHeading, inBold, inherited, prose) {
     if (el.nodeType === 3) {
       const start = text.length;
@@ -466,7 +480,7 @@ function inspectContent(root, expected, platform, isHint) {
       return;
     }
     if (el.nodeType !== 1 || el.hidden || el.style.display === 'none' || el.matches('script,style,template,.ProseMirror-separator')) return;
-    if (!expected && isHint(el, root, platform)) return;
+    if (!expected && (isHint(el, root, platform) || imageControl(el))) return;
     const tag = el.tagName;
     if (tag === 'IMG') {
       images++;
@@ -484,7 +498,10 @@ function inspectContent(root, expected, platform, isHint) {
     if (tag === 'LI') blocks.list++;
     if (tag === 'BLOCKQUOTE') blocks.quote++;
     if (tag === 'TABLE') blocks.table++;
-    if (tag === 'PRE') {
+    const caption = !expected && platform === 'toutiao' && el.matches('pre.caption-textarea-pre') &&
+      el.closest('.pgc-img-caption-wrapper')?.closest('div[contenteditable=false]')?.querySelector('.pgc-img-wrapper img');
+    if (tag === 'PRE' && !caption && !el.parentElement?.closest('pre')) {
+      codeStarts.push(start);
       blocks.code++;
       code.push(el.textContent.replace(/\r\n?/g, '\n').replace(/\n+$/, ''));
     }
@@ -507,6 +524,7 @@ function inspectContent(root, expected, platform, isHint) {
     }
     for (const child of el.childNodes) visit(child, inHeading || heading, inBold || heavy, current, prose);
     if (text.length > start) {
+      if (!expected && tag === 'P' && (platform === 'toutiao' || platform === 'xiaoheihe')) paragraphs.set(start, el);
       if (heading) headings.push([start, text.length]);
       if (heavy && !heading && !inHeading && !inBold) bold.push([start, text.length]);
     }
@@ -515,7 +533,7 @@ function inspectContent(root, expected, platform, isHint) {
   for (const node of root.childNodes) visit(node, false, false, {}, false);
   breaks.delete(0);
   breaks.delete(text.length);
-  return { text, breaks, headings, bold, styles, typography, blocks, code, images, broken, pending };
+  return { text, breaks, headings, bold, styles, typography, blocks, code, codeStarts, paragraphs, images, broken, pending };
 }
 
 async function fillInEditor(T, R, locate, inspect, checkDraft, isHint) {
@@ -568,6 +586,8 @@ async function fillInEditor(T, R, locate, inspect, checkDraft, isHint) {
   function readText(el) {
     return el.CodeMirror ? el.CodeMirror.getValue() : (el.value ?? el.innerText);
   }
+  const reviewDraft = T.draft && ['toutiao','zhihu','smzdm','xiaoheihe'].includes(T.platform);
+  const paragraphCode = reviewDraft && ['toutiao','xiaoheihe'].includes(T.platform);
   async function writeRich(el) {
     guard();
     if (T.platform === 'yidian') {
@@ -620,7 +640,9 @@ async function fillInEditor(T, R, locate, inspect, checkDraft, isHint) {
     return count;
   }
   function checkRich(src, dest) {
-    const problems = [], notes = [];
+    const problems = [], notes = [], warnings = [];
+    // 仅手动发布的草稿允许平台重排视觉样式。内容、分段和配图仍须一致。
+    const appearance = reviewDraft ? warnings : problems;
     if (src.text !== dest.text) problems.push('正文与原稿不一致，可能被截断、重复或未粘贴');
     else {
       // 复刻模板有时把 01 和章节名称放在两个块里，平台可将其合成同一标题。
@@ -637,39 +659,54 @@ async function fillInEditor(T, R, locate, inspect, checkDraft, isHint) {
       if (src.headings.length) {
         const displayed = [...dest.headings, ...dest.bold].sort((a,b) => a[0] - b[0]);
         const n = covered(src.headings, displayed);
-        if (n !== src.headings.length) problems.push('章节标题样式保留 ' + n + '/' + src.headings.length);
+        if (n !== src.headings.length) appearance.push('章节标题样式保留 ' + n + '/' + src.headings.length);
         else notes.push('章节 ' + n + ' 处' + (dest.headings.length < n ? '（部分转加粗）' : ''));
       }
       if (src.bold.length) {
         const n = covered(src.bold, dest.bold);
-        if (n !== src.bold.length) problems.push('加粗保留 ' + n + '/' + src.bold.length);
+        if (n !== src.bold.length) appearance.push('加粗保留 ' + n + '/' + src.bold.length);
         else notes.push('加粗 ' + n + ' 处');
       }
     }
-    const lostBlocks = Object.keys(src.blocks).filter(k => src.blocks[k] > dest.blocks[k])
+    // 头条和小黑盒可能将 pre 折成一段。只接受原位置、逐行、逐空格相同的段落。
+    let converted = false;
+    if (paragraphCode && src.code.length && !dest.code.length && src.text === dest.text) {
+      converted = src.code.every((code, i) => {
+        const p = dest.paragraphs.get(src.codeStarts[i]);
+        if (!p || !code.trim() || p.querySelector('img,iframe,video,[contenteditable=false]')) return false;
+        const copy = p.cloneNode(true);
+        for (const br of copy.querySelectorAll('br')) br.replaceWith('\n');
+        return copy.textContent.replace(/\xa0/g,' ').replace(/\n+$/, '') === code.replace(/\xa0/g,' ') &&
+          p.innerText.replace(/\xa0/g,' ').replace(/\n+$/, '') === code.replace(/\xa0/g,' ');
+      });
+      if (converted) warnings.push('代码块转为普通段落，换行和缩进已核对');
+    }
+    const lostBlocks = Object.keys(src.blocks).filter(k => !(k === 'code' && converted) && src.blocks[k] > dest.blocks[k])
       .map(k => ({list:'列表',quote:'引用',table:'表格',code:'代码块'})[k]);
     if (lostBlocks.length) problems.push(lostBlocks.join('、') + '结构丢失');
-    if (src.code.length && src.code.length === dest.code.length && src.code.some((block,i) => block !== dest.code[i]))
+    if (src.code.length && !converted && dest.code.length >= src.code.length &&
+        (src.code.length !== dest.code.length || src.code.some((block,i) => block !== dest.code[i])))
       problems.push('代码块内容或缩进已变化');
     if (src.images !== dest.images || dest.broken) problems.push('有效配图 ' + (dest.images - dest.broken) + '/' + src.images + ' 张');
     else if (dest.images) notes.push('配图 ' + dest.images + ' 张');
     if (dest.pending && (T.checkOnly || T.platform !== 'wechat')) problems.push('有 ' + dest.pending + ' 张配图仍为临时地址，未确认转存');
     if (src.styles.size) {
       const kept = Array.from(src.styles).filter(k => dest.styles.has(k)).length;
-      if (!kept) problems.push('平台过滤了全部内联排版样式');
+      if (!kept) appearance.push('平台过滤了全部内联排版样式');
       else {
+        if (reviewDraft && kept < src.styles.size) warnings.push('内联样式保留 ' + kept + '/' + src.styles.size + ' 类');
         notes.push('内联样式保留 ' + kept + '/' + src.styles.size + ' 类' + (kept < src.styles.size ? '，外观可能变化' : ''));
         const names = { color:'颜色', fontSize:'字号', lineHeight:'行高', letterSpacing:'字距', textIndent:'缩进', marginBottom:'段间距' };
         const changed = Object.keys(names).filter(k =>
           covered(src.typography[k], dest.typography[k]) < src.typography[k].length);
         if (changed.length) {
           const message = '正文' + changed.map(k => names[k]).join('、') + '已变化';
-          if (T.checkOnly) problems.push(message);
+          if (reviewDraft || T.checkOnly) appearance.push(message);
           else notes.push(message + '，请到平台核对，工作台将阻止发布');
         }
       }
     }
-    return { problems, notes };
+    return { problems, notes, warnings };
   }
 
   let src, mode;
@@ -677,6 +714,19 @@ async function fillInEditor(T, R, locate, inspect, checkDraft, isHint) {
     const template = document.createElement('template');
     template.innerHTML = T.html;
     src = inspect(template.content, true);
+    if (!T.checkOnly && paragraphCode && src.code.length) {
+      for (const pre of template.content.querySelectorAll('pre')) {
+        if (pre.children.length || pre.textContent.includes('\t')) continue;
+        const paragraph = document.createElement('p');
+        const lines = pre.textContent.replace(/\r\n?/g,'\n').split('\n');
+        lines.forEach((line,i) => {
+          if (i) paragraph.append(document.createElement('br'));
+          paragraph.append(line.replace(/^ +| {2,}| +$/g, spaces => '\xa0'.repeat(spaces.length)));
+        });
+        pre.replaceWith(paragraph);
+      }
+      T.html = template.innerHTML;
+    }
     if (src.broken && !T.checkOnly) return fail('正文有未准备好的配图，已保留原稿');
     if (!src.text && !src.images) return fail('富文本正文为空，已保留原稿');
   } else {
@@ -702,11 +752,12 @@ async function fillInEditor(T, R, locate, inspect, checkDraft, isHint) {
     // 发布前只读复核。页面异步过滤或同标题稿件发生变化后，不覆盖用户修改。
     const result = verify();
     if (!title || readText(title).trim() !== T.title.trim()) result.problems.push('标题与原稿不一致');
-    return { verified:!result.problems.length, reason:result.problems.join('，') };
+    return { verified:!result.problems.length, reason:result.problems.join('，'),
+      ...(result.warnings?.length ? { layoutWarning:result.warnings.join('，') } : {}) };
   }
   // 一些平台在事件结束后才异步过滤 HTML。首次读回通过后，再等标题写入和页面更新并复核。
   let result;
-  for (let i = 0; i < (T.rich ? 14 : 3); i++) {
+  for (let i = 0; i < (T.rich ? (reviewDraft ? 42 : 14) : 3); i++) {
     await wait(i < 2 ? 180 : 350);
     result = verify();
     if (!result.problems.length) break;
@@ -734,7 +785,7 @@ function editorExpr(task, rule, checkOnly) {
   const { checkEmpty, editorHint } = require('./draft_guard');
   const guard = draft ? checkEmpty.toString() : 'null';
   const data = {
-    checkOnly, platform:task.platform || '', title:task.title || '', body:task.body || '', html:task.bodyHtml || '',
+    checkOnly, draft:task.delivery === 'draft', platform:task.platform || '', title:task.title || '', body:task.body || '', html:task.bodyHtml || '',
     requireTitle:(draft || !!task.title) && pBy(task.platform)?.kind === 'article', rich:!!task.rich, markdown:!!task.markdown
   };
   return '(async function(){var T=' + JSON.stringify(data) + ';var R=' + JSON.stringify(rule || {}) +

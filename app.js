@@ -1723,7 +1723,7 @@ async function savePlatformDraft(task, page, rule, baseline, onStep) {
   if (result?.state === 'saved') {
     const final = await cdp.evaluate(await current(), PF.readbackExpr(task,rule), 12000);
     if (final?.verified !== true) return {ok:false,reason:'平台返回保存提示，但最终稿件未能核对。请到草稿箱检查标题和正文'};
-    return {ok:true,detail:result.reason || '平台已确认存稿，请手动发布'};
+    return {ok:true,layoutWarning:final.layoutWarning,detail:result.reason || '平台已确认存稿，请手动发布'};
   }
   return {ok:false,reason:result?.state==='waiting' || !result?.reason
     ? '平台未返回本次保存成功的提示，请查看草稿箱，必要时手动保存' : result.reason};
@@ -1907,7 +1907,8 @@ async function fillOne(task, opts) {
       task.filledAt = Date.now();
       const saved = await savePlatformDraft(task,page,rule,session,onStep);
       if (!saved.ok) return {ok:false,filled,reason:[saved.reason,...detail].join('；')};
-      return {ok:true,draftSaved:true,filled,detail:[saved.detail,...detail].join('；')};
+      const warning = saved.layoutWarning ? '排版待核对，' + saved.layoutWarning : '';
+      return {ok:true,draftSaved:true,filled,detail:[warning,saved.detail,...detail].filter(Boolean).join('；')};
     }
     if (filled > 0) return { ok: true, filled: filled, detail: detail.join('；') };
     return { ok: false, reason: detail.join('；') || '没有找到可写入的输入框' };
@@ -2548,7 +2549,7 @@ const server = http.createServer(async function (req, res) {
       const activeJob = Array.from(pushJobs.values()).find(job => job.status === 'running');
       return reply({
         activeJob,
-        ok: true, service: true, version:'2.5.2', tasksRevision, busy:fillBusy, browser: alive, browserName: browserName, tabs: tabs,
+        ok: true, service: true, version:'2.5.3', tasksRevision, busy:fillBusy, browser: alive, browserName: browserName, tabs: tabs,
         dockerMode: DOCKER_MODE, vncPort: VNC_PORT, authEnabled: auth.enabled,
         vncProtected: !!VNC_PORT && auth.enabled,
         backupCount: bks.length, lastBackupAt: bks.length ? bks[0].mtime : 0,
