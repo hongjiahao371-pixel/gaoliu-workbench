@@ -1,8 +1,27 @@
 'use strict';
 
+// 一处识别站点生成的不可编辑提示，空白检查与富文本回读共用。
+// 不根据文案单独放行。含子元素、图片或用户编辑内容时保留整段。
+function editorHint(node, root, platform) {
+  if (node.nodeType !== 1 || node.getAttribute('contenteditable') !== 'false' ||
+      node.shadowRoot || node.style.backgroundImage || node.childNodes.length !== 1 ||
+      node.firstChild.nodeType !== 3) return false;
+  if (platform === 'wechat') {
+    return root.matches('.ProseMirror') && node === root.firstElementChild &&
+      node.matches('div.editor_content_placeholder.edui-default.ProseMirror-widget') &&
+      node.textContent === '从这里开始写正文';
+  }
+  if (platform === 'toutiao') {
+    return node.matches('span.syl-placeholder.ProseMirror-widget') &&
+      node.parentElement?.parentElement === root && node.parentElement.matches('p') &&
+      node.textContent === '请输入正文';
+  }
+  return false;
+}
+
 /* 写平台草稿只接受空编辑器。该函数还会随 fillExpr 序列化到编辑页中，
    因此不引用 Node 变量，不读取、返回或比较原稿标题的具体内容。 */
-function checkEmpty(fields, titleOnly = false) {
+function checkEmpty(fields, titleOnly = false, platform = '', isHint = editorHint) {
   const unknown = { empty:false, reason:'无法确认编辑器为空，请切换到空白编辑页再试' };
   const blank = value => typeof value === 'string' && !/[^\s\u200b\u200c\u200d\u2060\ufeff]/.test(value);
 
@@ -19,13 +38,17 @@ function checkEmpty(fields, titleOnly = false) {
     // 放行常见编辑器的空段落与光标节点。可编辑的“请输入正文”仍视作用户内容。
     const doc = el.ownerDocument;
     const walker = doc.createTreeWalker(el, 5); // SHOW_ELEMENT | SHOW_TEXT
+    let ignoredText = null;
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (node === ignoredText) continue;
+      if (el === fields.body && isHint(node, el, platform)) {
+        ignoredText = node.firstChild;
+        continue;
+      }
       if (node.nodeType === 3) {
         if (blank(node.nodeValue)) continue;
-        if (node.parentElement.matches('.syl-placeholder.ProseMirror-widget[contenteditable="false"]')) continue;
         return false;
       }
-      if (node.matches('.syl-placeholder.ProseMirror-widget[contenteditable="false"]')) continue;
       if (node.matches('img.ProseMirror-separator:not([src],[srcset],[data-src],[data-original])') && !node.alt) continue;
       if (!node.isContentEditable || node.shadowRoot || node.style.backgroundImage ||
           !node.matches('p,div,span,br,section,b,strong,i,em,u,font,mark,s,small,sub,sup,h1,h2,h3,h4,h5,h6,blockquote')) return false;
@@ -48,8 +71,9 @@ function guardExpr(task, rule) {
   const { findEditors, pBy } = require('./platform');
   const requireTitle = pBy(task.platform)?.kind === 'article';
   return '(function(){try{return (' + checkEmpty.toString() + ')((' + findEditors.toString() +
-    ')(' + JSON.stringify(rule || {}) + ',' + requireTitle + ',' + !!task.rich + ',true));}' +
+    ')(' + JSON.stringify(rule || {}) + ',' + requireTitle + ',' + !!task.rich + ',true),false,' +
+    JSON.stringify(task.platform || '') + ',(' + editorHint.toString() + '));}' +
     'catch(_){return {empty:false,reason:"无法读取平台编辑器，请手动核对"};}})()';
 }
 
-module.exports = { guardExpr, checkEmpty };
+module.exports = { guardExpr, checkEmpty, editorHint };

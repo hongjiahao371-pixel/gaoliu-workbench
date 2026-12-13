@@ -447,7 +447,7 @@ function editorCheckExpr(task, rule) {
 
 /* 按去空白后的字符位置核对章节、强调和分段，兼容 strong→带字重的 span、
    p→div/br、分拆文本节点等转换。忽略编辑器自身的 style，不拿空壳标签当成功。 */
-function inspectContent(root, expected) {
+function inspectContent(root, expected, platform, isHint) {
   let text = '';
   const breaks = new Set(), headings = [], bold = [], styles = new Set();
   const blocks = { list:0, quote:0, table:0, code:0 }, code = [];
@@ -466,6 +466,7 @@ function inspectContent(root, expected) {
       return;
     }
     if (el.nodeType !== 1 || el.hidden || el.style.display === 'none' || el.matches('script,style,template,.ProseMirror-separator')) return;
+    if (!expected && isHint(el, root, platform)) return;
     const tag = el.tagName;
     if (tag === 'IMG') {
       images++;
@@ -517,7 +518,7 @@ function inspectContent(root, expected) {
   return { text, breaks, headings, bold, styles, typography, blocks, code, images, broken, pending };
 }
 
-async function fillInEditor(T, R, locate, inspect, checkDraft) {
+async function fillInEditor(T, R, locate, inspect, checkDraft, isHint) {
   const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
   const detail = [];
   const fail = reason => ({ filled:0, bodyWritten:false, titleWritten:false, detail, reason });
@@ -537,7 +538,7 @@ async function fillInEditor(T, R, locate, inspect, checkDraft) {
     const current = locate(R, T.requireTitle, T.rich, true);
     if (current.error || current.title !== title || current.body !== body)
       throw new Error('平台编辑框已变化，请到编辑页核对后再试');
-    const result = checkDraft(current, titleOnly);
+    const result = checkDraft(current, titleOnly, T.platform, isHint);
     if (!result.empty) throw new Error(result.reason);
   }
 
@@ -689,7 +690,7 @@ async function fillInEditor(T, R, locate, inspect, checkDraft) {
   }
   function verify() {
     if (!body.isConnected) return { problems:['正文框已变化'] };
-    if (T.rich) return checkRich(src, inspect(body, false));
+    if (T.rich) return checkRich(src, inspect(body, false, T.platform, isHint));
     const normalize = value => String(value).replace(/\r\n?/g, '\n').replace(/\n+$/, '').replace(/\xa0/g, ' ');
     const value = normalize(readText(body));
     const source = normalize(T.body);
@@ -730,13 +731,14 @@ function fillExpr(task, rule) { return editorExpr(task, rule, false); }
 function readbackExpr(task, rule) { return editorExpr(task, rule, true); }
 function editorExpr(task, rule, checkOnly) {
   const draft = task.delivery === 'draft' && !checkOnly;
-  const guard = draft ? require('./draft_guard').checkEmpty.toString() : 'null';
+  const { checkEmpty, editorHint } = require('./draft_guard');
+  const guard = draft ? checkEmpty.toString() : 'null';
   const data = {
     checkOnly, platform:task.platform || '', title:task.title || '', body:task.body || '', html:task.bodyHtml || '',
     requireTitle:(draft || !!task.title) && pBy(task.platform)?.kind === 'article', rich:!!task.rich, markdown:!!task.markdown
   };
   return '(async function(){var T=' + JSON.stringify(data) + ';var R=' + JSON.stringify(rule || {}) +
-    ';return (' + fillInEditor.toString() + ')(T,R,(' + findEditors.toString() + '),(' + inspectContent.toString() + '),(' + guard + '));})()';
+    ';return (' + fillInEditor.toString() + ')(T,R,(' + findEditors.toString() + '),(' + inspectContent.toString() + '),(' + guard + '),(' + editorHint.toString() + '));})()';
 }
 
 /* 注入：进入点选校准模式。点一下页面元素，生成尽量短且唯一的 CSS 选择器。 */

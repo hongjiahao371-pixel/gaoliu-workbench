@@ -51,13 +51,13 @@ async function start(t, { settings = {}, tasks = [] } = {}) {
     async pages() { return pages; }
     async findPage(test) { return pages.find(test) || null; }
     async activate(id) { record(pages.find(p => p.id === id), 'activate'); return true; }
-    async openTab() { unexpected.push('openTab'); }
+    async openTab(url) { if (editor.newTab) return editor.newTab(url); unexpected.push('openTab'); }
     async evaluate(page, expr) {
       if (expr === 'scrape') return null;
       if (expr === 'fields') return {};
       record(page, expr);
       switch (expr) {
-        case 'guard': return { empty:editor.empty, reason:editor.empty ? '' : '原稿未清空' };
+        case 'guard': return editor.probe?.(page) || { empty:editor.empty, reason:editor.empty ? '' : '原稿未清空' };
         case 'baseline': return { state:'ready', clicked:false, id:'session-' + page.id };
         case 'dispose': return null;
         case 'fill':
@@ -291,4 +291,31 @@ test('动态平台不接受文章草稿任务，拒绝请求时不修改台账',
   await api('tasks', { tasks:[sample('x','weibo')] }, 400);
   assert.deepEqual(disk(), []);
   assert.deepEqual(calls, []);
+});
+
+test('新建页自动恢复已有稿件时保留旧稿，后续平台仍能继续',async t=>{
+  const { api, disk, editor, pages, actions }=await start(t);
+  pages.unshift({id:'old-yidian',url:'https://mp.yidianzixun.com/#/Writing/articleEditor'});
+  editor.newTab = url => {pages.unshift({id:'new-yidian',url});return 'new-yidian';};
+  let reads=0;
+  editor.probe = pg => {
+    if(!pg.id.endsWith('yidian'))return {empty:true};
+    if(pg.id==='new-yidian' && !reads++)return {empty:true};
+    return {empty:false,reason:'平台正文已有内容或状态不明，已停止以免覆盖原稿'};
+  };
+  await api('tasks',{tasks:[sample('a','yidian'),sample('b','toutiao')]});
+  assert.equal(reads,2);
+  assert.equal(disk()[0].status,'pending');
+  assert.match(disk()[0].note,/恢复了旧稿/);
+  assert.equal(disk()[1].status,'draft_saved');
+  assert.equal(actions().filter(x=>x==='fill').length,1);
+});
+
+test('原标签在聚焦前恢复旧稿时，上传图片和写入前即停止',async t=>{
+  const {api,editor,actions,disk}=await start(t);
+  let n=0;
+  editor.probe=()=>({empty:!n++,reason:'平台正文已有内容'});
+  await api('tasks',{tasks:[sample()]});
+  assert.deepEqual(actions(),['guard','guard']);
+  assert.equal(disk()[0].status,'pending');
 });

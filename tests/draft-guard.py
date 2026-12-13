@@ -107,6 +107,83 @@ def run():
         ]:
             check(title+body,True,expressions({**article,'platform':key},None)[0])
 
+        # WeChat's blank rich-text editor renders a real, non-editable text widget.
+        wx = {**article, 'platform':'wechat'}
+        wx_guard, wx_fill, wx_read = expressions(wx, None)
+        widget = ('<div class="editor_content_placeholder edui-default ProseMirror-widget" '
+                  'contenteditable="false" style="position:absolute;pointer-events:none;user-select:none;'
+                  'font-size:14px;z-index:-1;left:4px">从这里开始写正文</div>')
+        def wechat_page(contents, title_html=title):
+            return title_html + ('<div id="ueditor_0"><div class="ProseMirror ProseMirror-focused" '
+                    'contenteditable="true">' + contents +
+                    '<section><span leaf=""><br class="ProseMirror-trailingBreak"></span></section></div></div>')
+        ready = wechat_page(widget)
+        check(ready, True, wx_guard)
+        for content in [widget+'已有正文', widget+'<img src="data:,">', widget+'<div hidden>恢复的稿件</div>',
+                        '<p>从这里开始写正文</p>', widget.replace('false','true'),
+                        widget.replace('从这里开始写正文','这是真实稿件'),widget.replace('edui-default','other'),
+                        widget.replace('</div>','<img src="data:,"></div>'),
+                        widget.replace('left:4px','background-image:url(data:,)')]:
+            check(wechat_page(content), False, wx_guard)
+        check(wechat_page(widget, '<input id="title" value="草稿">'), False, wx_guard)
+        check(ready, False, expressions(article,dict(editorTitle=['#title'],editorBody=['.ProseMirror']))[0])
+        # The same guard must allow the simulated paste, but catch a delayed restore before paste.
+        check(ready, True, wx_guard)
+        page.evaluate("""() => {
+            const body = document.querySelector('#ueditor_0 .ProseMirror');
+            body.onpaste = e => {e.preventDefault(); body.innerHTML = e.clipboardData.getData('text/html');};
+        }""")
+        result = page.evaluate(wx_fill)
+        assert result['bodyWritten'] and result['titleWritten'], result
+        assert page.evaluate(wx_read)['verified']
+        check(ready, True, wx_guard)
+        page.evaluate("""() => {
+            const body = document.querySelector('#ueditor_0 .ProseMirror');
+            body.onfocus = () => {body.append('恢复的稿件');};
+        }""")
+        assert not page.evaluate(wx_fill)['bodyWritten']
+        assert not page.input_value('#title') and not page.evaluate('events.includes("paste")')
+        assert '恢复的稿件' in page.locator('#ueditor_0 .ProseMirror').inner_text()
+
+        # The same placeholder must not pollute rich-text readback if it lingers after paste.
+        tt_widget = '<p><span class="syl-placeholder ProseMirror-widget" contenteditable="false">请输入正文</span><br></p>'
+        for task, hint in [(article, tt_widget), (wx, widget)]:
+            g, write, read = expressions(task)
+            markup = title + '<div id="editor" contenteditable="true" class="ProseMirror">'+hint+'</div>'
+            check(markup, True, g)
+            page.evaluate("""() => {const el=document.querySelector('#editor');
+                el.onpaste=e=>{e.preventDefault(); el.insertAdjacentHTML('beforeend',e.clipboardData.getData('text/html'));};
+            }""")
+            result = page.evaluate(write)
+            assert result['bodyWritten'] and result['titleWritten'], result
+            assert page.evaluate(read)['verified']
+            page.evaluate("""() => document.querySelector('.ProseMirror-widget').textContent='真正的旧稿'""")
+            assert not page.evaluate(read)['verified']
+        for content in [tt_widget.replace('请输入正文','旧稿'), tt_widget+'<img>', tt_widget+'<div hidden>旧内容</div>',
+                        tt_widget.replace('请输入正文','请输入正文<img>'),tt_widget.replace('false','true')]:
+            check(title+editor(content),False)
+        check(title+editor(tt_widget),False,expressions(wx)[0])
+        # The 17 article adapters accept ordinary placeholder attributes but never editable hints.
+        platforms = json.loads(subprocess.check_output(['node','-e',"""
+          console.log(JSON.stringify(require('./platform').PLATFORMS.filter(p=>p.kind==='article')))
+        """], cwd=src,text=True))
+        assert len(platforms)==17
+        for pf in platforms:
+            task = dict(article,platform=pf['key'],rich=pf['format']=='rich')
+            group = expressions(task)[0]
+            check(title+editor('<p data-placeholder="请输入正文"><br></p>'),True,group)
+            check(title+editor('<p>请输入正文</p>'),False,group)
+            check(title+editor('<p><span contenteditable=false class="ProseMirror-widget">卡片</span></p>'),False,group)
+            check(title+editor('<p><img data-src="photo"></p>'),False,group)
+        # Realistic structures from editors that restored an older article on opening.
+        for key, heading, body in [
+            ('yidian','<input class="post-title" value="恢复的旧标题">','<div class="editor-content medium-editor-element" contenteditable=true>旧稿<img></div>'),
+            ('baijiahao','<div class="input-box"><div contenteditable="true"><p><span>旧标题</span></p></div></div>',
+             '<iframe id="ueditor_0" srcdoc="<body contenteditable=true>旧文<img></body>"></iframe>')]:
+            g, w, _=expressions(dict(article,platform=key),None)
+            check(heading+body,False,g)
+            assert not page.evaluate(w)['bodyWritten'] and not page.evaluate('events.includes("paste")')
+
         # First check is not a reservation. Delayed restores after focus and during native-paste fallback must be protected.
         for delay in (0,180):
             check(title+editor(),True)

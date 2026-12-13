@@ -1045,7 +1045,7 @@ async function uploadOneImageToZhihuOnce(page, buf, mime) {
         'x-oss-user-agent': ossUa,
         'Authorization': 'OSS ' + tk.access_id + ':' + sig
       },
-      body: buf
+      body: buf, signal: AbortSignal.timeout(45000)
     });
     if (!putResp.ok) throw new Error('知乎 OSS 上传失败: HTTP ' + putResp.status);
     await cdp.evaluate(page, '(async function(){' +
@@ -1091,31 +1091,32 @@ async function prepareZhihuHtml(page, html, onStep) {
   }
   if (!srcList.length) return { html: html, uploaded: 0, total: 0, errors: [] };
 
-  let out = html, uploaded = 0;
-  const errors = [];
-  for (let idx = 0; idx < srcList.length; idx++) {
-    const src = srcList[idx];
-    if (typeof onStep === 'function') onStep('正在上传知乎配图 ' + (idx + 1) + '/' + srcList.length + '…');
-    try {
-      let buf = null, mime = 'image/jpeg';
-      if (src.indexOf('data:image/') === 0) {
-        const dm = src.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/);
-        if (dm) { mime = dm[1].toLowerCase(); buf = Buffer.from(dm[2].replace(/\s+/g, ''), 'base64'); }
-      } else if (src.indexOf('/api/media/') === 0 || src.indexOf('/api/cover/') === 0) {
-        const fname = decodeURIComponent(src.split('/').pop());
-        const f = src.indexOf('/api/media/') === 0 ? IMP.resolveMediaFile(DATA, fname) : IMP.resolveCoverFile(DATA, fname);
-        if (f) { buf = fs.readFileSync(f.filePath); mime = f.mime; }
+  // 所有配图齐全才能写入。限制并发，首个明确失败后不再发起剩余图片的请求，
+  // 等已在途的上传结束再交还编辑锁，避免缺图写入或阻塞批次中后面的站点。
+  const urls = new Map(), errors = [];
+  let cursor = 0;
+  async function worker() {
+    while (!errors.length && cursor < srcList.length) {
+      const idx = cursor++, src = srcList[idx];
+      try {
+        const { buf, mime } = resolveImgSourceBuffer(src);
+        if (!buf?.length) throw new Error('本地图片缺失，请检查素材库');
+        const uploaded = await uploadOneImageToZhihu(page, buf, mime);
+        if (!/^https?:\/\/[^\s"'<>]+$/i.test(uploaded)) throw new Error('知乎未返回有效图片地址');
+        urls.set(src, uploaded);
+        if (onStep) onStep('已上传知乎配图 ' + urls.size + '/' + srcList.length + ' 张…');
+      } catch (e) {
+        errors.push('第 ' + (idx + 1) + ' 张：' + e.message);
       }
-      if (!buf || !buf.length) continue;
-      const zhUrl = await uploadOneImageToZhihu(page, buf, mime);
-      out = out.split('src="' + src + '"').join('src="' + zhUrl + '" data-original="' + zhUrl + '"');
-      uploaded++;
-    } catch (e) {
-      errors.push(e.message);
-      console.log('[稿流] 知乎单张配图上传跳过:', e.message);
     }
   }
-  return { html: out, uploaded: uploaded, total: srcList.length, errors: errors };
+  if (onStep) onStep('正在上传知乎配图 0/' + srcList.length + '…');
+  await Promise.all(Array.from({ length:Math.min(2,srcList.length) },worker));
+  const out = html.replace(re, (all, src) => {
+    const url = urls.get(src);
+    return url ? 'src="' + url + '" data-original="' + url + '"' : all;
+  });
+  return { html:out, uploaded:urls.size, total:srcList.length, errors };
 }
 
 /* 知乎：其他稿件打开时换到空白草稿。同标题重推通过编辑器选区替换，
@@ -1653,7 +1654,12 @@ async function selectDraftEditor(task, page, rule, allowOpen, onStep) {
   const guard = p => cdp.evaluate(p, require('./draft_guard').guardExpr(task,rule), 5000).catch(() => null);
   if (!sameDraftPlatform(page,key)) throw new Error('创作页与目标平台不符，未写入');
   let state = await guard(page);
-  if (state?.empty) return page;
+  if (state?.empty) {
+    // 已有标签也可能刚刚载入。先等自动恢复，再准备配图，实际写入前仍会复查。
+    await sleep(750);
+    state = await guard(page);
+    if (state?.empty) return page;
+  }
   const old = new URL(page.url);
   if (allowOpen && old.protocol === 'https:') {
     // 仅允许进入新建页。绝不清空已有的编辑区、恢复上一稿或借用发布按钮。
@@ -1673,6 +1679,7 @@ async function selectDraftEditor(task, page, rule, allowOpen, onStep) {
     if (url && PF.matchPlatform(url)?.key === key) {
       onStep('保留原页面，正在打开新的空白编辑页…');
       const id = await cdp.openTab(url);
+      state = null;
       for (let n = 0; id && n < 25; n++) {
         await sleep(500);
         const candidate = (await cdp.pages()).find(p => p.id === id);
@@ -1687,6 +1694,9 @@ async function selectDraftEditor(task, page, rule, allowOpen, onStep) {
           break;
         }
         if (state?.reason?.includes('已有内容')) break;
+      }
+      if (id && state?.reason?.includes('已有内容')) {
+        throw new Error(PF.pBy(key).name + '新建页可能恢复了旧稿，或编辑器尚不可写。已保留原稿。请先在平台确认旧稿已保存，再打开空白编辑页，单独重试该站');
       }
     }
   }
@@ -2538,7 +2548,7 @@ const server = http.createServer(async function (req, res) {
       const activeJob = Array.from(pushJobs.values()).find(job => job.status === 'running');
       return reply({
         activeJob,
-        ok: true, service: true, version:'2.5.1', tasksRevision, busy:fillBusy, browser: alive, browserName: browserName, tabs: tabs,
+        ok: true, service: true, version:'2.5.2', tasksRevision, busy:fillBusy, browser: alive, browserName: browserName, tabs: tabs,
         dockerMode: DOCKER_MODE, vncPort: VNC_PORT, authEnabled: auth.enabled,
         vncProtected: !!VNC_PORT && auth.enabled,
         backupCount: bks.length, lastBackupAt: bks.length ? bks[0].mtime : 0,
