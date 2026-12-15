@@ -361,7 +361,7 @@ function mergedRule(key) {
 }
 function isEditorUrl(url) { return /write|publish|edit|create|upload|article|post|draft|builder|graphic/i.test(url || ''); }
 
-async function pageFor(key, preferEditor) {
+async function pageFor(key, preferEditor, forDraft = false) {
   const pages = await cdp.pages();
   const hits = pages.filter(function (p) {
     const m = PF.matchPlatform(p.url);
@@ -370,6 +370,15 @@ async function pageFor(key, preferEditor) {
   if (!hits.length) return null;
   const real = hits.filter(pg => !pg.url.includes('/__demo'));
   const candidates = real.length ? real : hits;
+  if (key === 'wechat' && forDraft && real.length) {
+    // 登录后首页和上一次的图文页可能同时存在。只在同一后台会话内选择编辑器。
+    const tabs = real.map(page => ({ page, ctx:wechatTabContext(page) })).filter(t => t.ctx?.token);
+    const homes = tabs.filter(t => new URL(t.page.url).pathname === '/cgi-bin/home');
+    const sessions = new Set((homes.length ? homes : tabs).map(t => t.ctx.token));
+    if (sessions.size > 1) throw new Error('检测到多个公众号登录会话，请保留目标账号的后台和编辑页，核对其他页面后再试。未写入稿件');
+    const active = tabs.filter(t => sessions.has(t.ctx.token));
+    return (active.find(t => t.ctx.editor) || homes[0] || active[0])?.page || real[0];
+  }
   if (preferEditor) {
     const ed = candidates.filter(function (p) { return isEditorUrl(p.url); });
     if (ed.length) return ed[0];
@@ -378,10 +387,12 @@ async function pageFor(key, preferEditor) {
 }
 
 async function syncAll() {
-  if (syncBusy) return;
+  if (syncBusy || fillBusy) return;
   syncBusy = true;
   try {
     if (!(await cdp.reachable())) {
+      // 系统繁忙时调试端口可能暂时无响应，避免再启动一个 Chromium 争用同一份用户目录。
+      if (fillBusy || (browserChild?.pid && browserChild.exitCode === null && !browserChild.signalCode)) return;
       if (DOCKER_MODE && !browserRecovering && process.env.NO_BROWSER !== '1') {
         browserRecovering = true;
         try {
@@ -399,6 +410,7 @@ async function syncAll() {
     // 同一平台可能同时开着首页（含账号名/近期作品）和编辑页，按平台汇总多标签页信息再更新
     const grouped = {};
     for (const page of pages) {
+      if (fillBusy) return;
       const p = PF.matchPlatform(page.url);
       if (!p) continue;
       if ((page.url || '').indexOf('/__demo') < 0) opened[p.key] = 1;
@@ -1653,7 +1665,11 @@ async function selectDraftEditor(task, page, rule, allowOpen, onStep) {
   const key = task.platform;
   const guard = p => cdp.evaluate(p, require('./draft_guard').guardExpr(task,rule), 5000).catch(() => null);
   if (!sameDraftPlatform(page,key)) throw new Error('创作页与目标平台不符，未写入');
-  let state = await guard(page);
+  const wx = key === 'wechat' ? wechatTabContext(page) : null;
+  if (key === 'wechat' && !wx?.demo && !wx?.token)
+    throw new Error('当前公众号页面没有后台登录会话，请在稿流远程浏览器确认已进入公众号后台首页。未写入稿件');
+  const ready = !wx || wx.demo || (wx.editor && (await inspectWechatEditor(page,rule))?.ready);
+  let state = ready ? await guard(page) : null;
   if (state?.empty) {
     // 已有标签也可能刚刚载入。先等自动恢复，再准备配图，实际写入前仍会复查。
     await sleep(750);
@@ -1680,11 +1696,22 @@ async function selectDraftEditor(task, page, rule, allowOpen, onStep) {
       onStep('保留原页面，正在打开新的空白编辑页…');
       const id = await cdp.openTab(url);
       state = null;
-      for (let n = 0; id && n < 25; n++) {
+      let redirected = false, browserSlow = false;
+      const deadline = Date.now() + 30000;
+      for (let n = 0; id && n < (wx ? 50 : 25) && Date.now() < deadline; n++) {
         await sleep(500);
         const candidate = (await cdp.pages()).find(p => p.id === id);
         if (!sameDraftPlatform(candidate,key)) continue;
-        if (key === 'wechat' && !(await inspectWechatEditor(candidate,rule).catch(()=>null))?.ready) continue;
+        if (wx) {
+          const current = wechatTabContext(candidate);
+          if (!current?.token) { redirected = true; continue; }
+          if (current.token !== wx.token) throw new Error('公众号登录会话已变化，请在目标账号后台重新打开图文编辑页。未写入稿件');
+          redirected = false;
+          if (!current.editor) continue;
+          const check = await inspectWechatEditor(candidate,rule).catch(() => null);
+          if (!check) { browserSlow = true; continue; }
+          if (!check.ready) continue;
+        }
         state = await guard(candidate);
         if (state?.empty) {
           // 等候应用恢复自动保存的旧稿，写入前还有第二次检查。
@@ -1695,12 +1722,61 @@ async function selectDraftEditor(task, page, rule, allowOpen, onStep) {
         }
         if (state?.reason?.includes('已有内容')) break;
       }
+      if (wx && !state) {
+        if (redirected) throw new Error('公众号新建页未带有效登录会话，可能跳回了登录页。请在远程浏览器核对当前账号，未写入稿件');
+        if (browserSlow) throw new Error('远程浏览器未及时响应，无法核对公众号编辑器。未写入稿件，稍后单独重试');
+        throw new Error('公众号后台未出现可用的图文标题和正文框，请查看远程浏览器是否有弹窗或加载异常。未写入稿件');
+      }
       if (id && state?.reason?.includes('已有内容')) {
         throw new Error(PF.pBy(key).name + '新建页可能恢复了旧稿，或编辑器尚不可写。已保留原稿。请先在平台确认旧稿已保存，再打开空白编辑页，单独重试该站');
       }
     }
   }
   throw new Error((state?.reason || '未找到可确认的空白编辑页') + '。请在该平台新建空白稿件后重试');
+}
+
+// 微信的“已保存”提示可能先于编辑器重绘消失。仅在新建稿已分配编号时，
+// 以新开的同会话草稿列表独立核对。不能只凭同名、旧页面或地址改变放行。
+async function confirmWechatDraft(task, editor) {
+  const ctx = wechatTabContext(editor);
+  if (task.platform !== 'wechat' || !ctx?.editor || !ctx.token || !task.title?.trim()) return false;
+  const url = new URL(editor.url);
+  const id = url.searchParams.get('appmsgid');
+  if (!/^\d+$/.test(id) || url.searchParams.has('isNew') || url.searchParams.get('type') !== '77') return false;
+  const list = 'https://mp.weixin.qq.com/cgi-bin/appmsg?begin=0&count=10&type=77&action=list_card&token=' + ctx.token + '&lang=zh_CN';
+  function matches(id, title, href) {
+    if (location.href !== href || document.readyState !== 'complete') return false;
+    const cards = [...document.querySelectorAll('.weui-desktop-card[data-appid]')]
+      .filter(el => el.getAttribute('data-appid') === id && el.getBoundingClientRect().width > 0);
+    if (cards.length !== 1) return false;
+    const cover = cards[0].querySelector('.weui-desktop-publish__cover__title');
+    // 微信列表把普通空格显示为不换行空格，逐个归一，不合并或删除标题中的空格。
+    const normalized = value => value.trim().replace(/[\u00a0\u202f]/g, ' ');
+    return !!cover?.getBoundingClientRect().width && normalized(cover.innerText) === normalized(title);
+  }
+  const expression = '(' + matches.toString() + ')(...' + JSON.stringify([id, task.title, list]) + ')';
+  let targetId;
+  try {
+    const r = await cdp.browserCommand('Target.createTarget', {url:list,background:true});
+    targetId = r?.targetId;
+    if (!targetId) return false;
+    for (let i=0; i<16; i++) {
+      await sleep(600);
+      const pg = (await cdp.pages()).find(p => p.id === targetId);
+      if (!pg || pg.url !== list) continue;
+      if (await cdp.evaluate(pg, expression, 3500)) return true;
+    }
+  } catch (_) { /* 无法查证时维持待核对，不重试写入 */ }
+  finally {
+    if (targetId) {
+      try {
+        const pg = (await cdp.pages()).find(p => p.id === targetId);
+        if (pg?.url === list && await cdp.evaluate(pg, 'document.visibilityState==="hidden" && !document.querySelector("[contenteditable=true]")', 2500))
+          await cdp.closeTab(targetId);
+      } catch (_) {}
+    }
+  }
+  return false;
 }
 
 async function savePlatformDraft(task, page, rule, baseline, onStep) {
@@ -1716,14 +1792,34 @@ async function savePlatformDraft(task, page, rule, baseline, onStep) {
   // 点击与查询严格分离。未收到回执时只读查询，不能重复点击。
   let result = await cdp.evaluate(await current(),draftExpr(task.platform,'save',baseline),6500);
   if (result?.state === 'waiting') onStep(result.clicked ? '已点存草稿，正在等待保存回执…' : '正在等待平台自动保存…');
-  for (let n=0; n<20 && result?.state==='waiting'; n++) {
-    await sleep(550);
+  // 知乎写入后往往先分配文章地址，封面和自动保存会晚于正文。延长只读观察，不再次点击。
+  const zhihu = task.platform === 'zhihu';
+  for (let n=0; n<(zhihu ? 32 : 20) && result?.state==='waiting'; n++) {
+    await sleep(zhihu && n >= 10 ? 1100 : 550);
     result = await cdp.evaluate(await current(),draftExpr(task.platform,'check',baseline),4000);
+  }
+  if (task.platform === 'wechat' && result?.state === 'waiting' && result.clicked && result.wechatCreated) {
+    onStep('正在微信草稿箱核对本次草稿编号和标题…');
+    const editor = await current();
+    const listed = await confirmWechatDraft(task, editor);
+    const original = await current();
+    if (original.url !== editor.url) return {ok:false,reason:'公众号编辑页已变化，请核对微信草稿箱'};
+    result = await cdp.evaluate(original,draftExpr(task.platform,'check',baseline),4000);
+    if (listed && result?.state === 'waiting' && result.wechatCreated && result.clicked) {
+      result = {state:'saved',reason:'已在微信草稿箱核对本次草稿编号和标题，请手动发布'};
+    }
   }
   if (result?.state === 'saved') {
     const final = await cdp.evaluate(await current(), PF.readbackExpr(task,rule), 12000);
     if (final?.verified !== true) return {ok:false,reason:'平台返回保存提示，但最终稿件未能核对。请到草稿箱检查标题和正文'};
     return {ok:true,layoutWarning:final.layoutWarning,detail:result.reason || '平台已确认存稿，请手动发布'};
+  }
+  if (zhihu && result?.state === 'waiting') {
+    const target = await current();
+    const url = new URL(target.url);
+    const assigned = url.origin === 'https://zhuanlan.zhihu.com' && /^\/p\/\d+\/edit\/?$/.test(url.pathname);
+    const info = assigned ? '知乎已分配文章编辑地址' : '知乎标题和正文已写入';
+    return {ok:false,reason:info+'，尚未确认自动保存。请到知乎草稿箱的「文章」列表按标题核对，请勿重复推送'};
   }
   return {ok:false,reason:result?.state==='waiting' || !result?.reason
     ? '平台未返回本次保存成功的提示，请查看草稿箱，必要时手动保存' : result.reason};
@@ -1736,7 +1832,7 @@ async function fillOne(task, opts) {
   }
   const onStep = typeof opts.onStep === 'function' ? opts.onStep : function () {};
   const allowAutoOpen = opts.autoOpen !== undefined ? !!opts.autoOpen : (store.settings.autoOpenOnPush !== false);
-  let page = await pageFor(task.platform, true);
+  let page = await pageFor(task.platform, true, task.delivery === 'draft');
   let autoOpenedNote = '';
   if (!page && allowAutoOpen) {
     const op = await ensurePlatformTabOpen(task.platform, onStep);
@@ -2549,7 +2645,7 @@ const server = http.createServer(async function (req, res) {
       const activeJob = Array.from(pushJobs.values()).find(job => job.status === 'running');
       return reply({
         activeJob,
-        ok: true, service: true, version:'2.5.3', tasksRevision, busy:fillBusy, browser: alive, browserName: browserName, tabs: tabs,
+        ok: true, service: true, version:'2.5.4', tasksRevision, busy:fillBusy, browser: alive, browserName: browserName, tabs: tabs,
         dockerMode: DOCKER_MODE, vncPort: VNC_PORT, authEnabled: auth.enabled,
         vncProtected: !!VNC_PORT && auth.enabled,
         backupCount: bks.length, lastBackupAt: bks.length ? bks[0].mtime : 0,
@@ -2591,7 +2687,16 @@ const server = http.createServer(async function (req, res) {
       const t = store.tasks.find(x=>x.id===b.id);
       if (!t) throw invalid('任务不存在',404);
       return reply(await withEditorLock(async () => {
-        const pg = await findDraftTab(t).catch(()=>null);
+        const pg = await findDraftTab(t);
+        if (!pg && t.platform === 'zhihu' && t.delivery === 'draft' &&
+            ['draft_saved','draft_unknown'].includes(t.status)) {
+          // 原标签已丢失时只去文章草稿列表，不打开新文或猜测同名稿件。
+          const listUrl = 'https://www.zhihu.com/creator/manage/creation/draft?type=article';
+          const list = await cdp.findPage(p => p.url === listUrl);
+          if (list ? await cdp.activate(list.id) === false : !await cdp.openTab(listUrl))
+            throw invalid('未能打开知乎文章草稿箱，请在平台内按标题核对',409);
+          return {ok:true,draftList:true};
+        }
         if (!pg) throw invalid('原标签页已关闭或浏览器已重启，请在平台草稿箱按标题查找',409);
         if (await cdp.activate(pg.id) === false) throw invalid('未能切换至原标签，请到平台草稿箱核对',409);
         return {ok:true};

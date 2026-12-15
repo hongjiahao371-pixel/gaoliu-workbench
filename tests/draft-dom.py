@@ -155,6 +155,88 @@ def run():
         s=init('<a id=js_submit class="weui-desktop-btn" href="javascript:;">保存为草稿</a>')
         check('微信草稿按钮明确文字',s,'waiting',1)
         check('微信重用同编号发布不可点',init('<button id=js_submit>发布</button>'),'waiting')
+        # 公众号图文工具栏的 span 和 button 是同一个操作，测试只点击内层一次。
+        wx_button='<button type="button">保存为草稿</button>'
+        wx_wrap='<div class="tool_bar"><span id="js_submit" class="btn btn_input btn_primary r">'+wx_button+'</span></div>'
+        s=init(wx_wrap+status)
+        check('公众号工具栏内层保存按钮',s,'waiting',1)
+        check('公众号不重复点击',s,'waiting',1,'check')
+        ev('draftState.textContent="草稿保存成功"')
+        check('公众号等待明确保存回执',s,'saved',1,'check')
+        for unsafe in [
+            wx_wrap.replace('type="button"','type="submit"'),
+            wx_wrap.replace('type="button"','aria-label="发布" type="button"'),
+            wx_wrap.replace('type="button"','formaction="/publish" type="button"'),
+            wx_wrap.replace('btn_input','btn_input publish'),
+            wx_wrap.replace('btn_input','btn_input" data-action="send'),
+            wx_wrap.replace('tool_bar','other'),
+            wx_wrap.replace(wx_button,wx_button+'<a hidden href="/publish">发表</a>'),
+            wx_wrap.replace(wx_button,wx_button+'<button hidden>保存为草稿</button>'),
+            wx_wrap.replace('保存为草稿','保存为草稿<span hidden>并发布</span>'),
+            '<form>'+wx_wrap+'</form>',wx_wrap+wx_wrap,wx_wrap+save,
+        ]:
+            check('微信可疑组合控件 '+unsafe,init(unsafe),'manual')
+        for disabled in ['disabled','aria-disabled="true"','style="pointer-events:none"']:
+            check('微信内层不可用 '+disabled,init(wx_wrap.replace('<button ','<button '+disabled+' ')),'waiting')
+        # 路由已由本地模拟 HTML 接管，不向微信发出请求。
+        s=init(wx_wrap+status,url='https://mp.weixin.qq.com/cgi-bin/appmsg?t=media/appmsg_edit_v2&action=edit&isNew=1')
+        check('微信图文新建页允许唯一草稿动作',s,'waiting',1)
+        label='<span class="send_wording">保存为草稿</span>'
+        actual=wx_wrap.replace('保存为草稿', label)
+        check('公众号按钮内的纯展示文字',init(actual,url='https://mp.weixin.qq.com/cgi-bin/appmsg?action=edit'),'waiting',1)
+        for unsafe in [
+            label.replace('class=', 'onclick="void(0)" class='),
+            label.replace('class=', 'role="button" class='),
+            label.replace('send_wording','publish'),
+            label.replace('send_wording','send_wording publish'),
+            label.replace('send_wording','send_button'),
+            label.replace('send_wording','weui-desktop-btn'),
+            label.replace('class=', 'data-action="send" class='),
+            label.replace('保存为草稿','<span>保存为草稿</span>'),
+            label+'<i hidden></i>',
+            '<a href="/send">保存为草稿</a>'
+        ]:
+            check('微信按钮不允许多层或可执行子节点',init(actual.replace(label,unsafe),url='https://mp.weixin.qq.com/cgi-bin/appmsg?action=edit'),'manual')
+        wx_new='https://mp.weixin.qq.com/cgi-bin/appmsg?t=media/appmsg_edit_v2&action=edit&isNew=1&type=77&createType=0&token=123&lang=zh_CN'
+        wx_saved='https://mp.weixin.qq.com/cgi-bin/appmsg?t=media/appmsg_edit&action=edit&reprint_confirm=1&timestamp=123456&type=77&appmsgid=789&token=123&lang=zh_CN'
+        receipt='<div class="page_tips success">已保存</div>'
+        def change_url(new_url):
+            ev('history.replaceState(null,"",'+json.dumps(new_url)+')')
+        def show_receipt():
+            ev('document.body.insertAdjacentHTML("beforeend",'+json.dumps(receipt)+')')
+        s=init(actual,url=wx_new)
+        check('微信真实新建路径',s,'waiting',1)
+        change_url(wx_saved)
+        check('微信仅分配编号没有回执仍等待',s,'waiting',1,'check')
+        assert ev(s['check']).get('wechatCreated') is True
+        show_receipt()
+        check('微信新编号及回执同时核对',s,'saved',1,'check')
+        change_url(wx_saved.replace('789','987'))
+        check('微信切到另一篇必须停止',s,'manual',1,'check')
+        s=init(actual+receipt,url=wx_new)
+        check('微信忽略旧回执',s,'waiting',1)
+        change_url(wx_saved)
+        check('微信旧回执加新编号仍不能确认',s,'waiting',1,'check')
+        s=init(actual,url=wx_new)
+        check('微信回执先到',s,'waiting',1)
+        show_receipt()
+        ev('document.querySelector(".page_tips").remove()')
+        change_url(wx_saved)
+        check('微信回执先到且已消失',s,'saved',1,'check')
+        for target in [wx_saved.replace('token=123','token=222'),wx_saved.replace('789','x'),
+                       wx_saved.replace('action=edit','action=publish'),wx_saved+'&token=444',
+                       wx_saved+'&fakeid=1',wx_saved.replace('type=77','type=10')]:
+            s=init(actual,url=wx_new)
+            check('微信保存前置',s,'waiting',1)
+            change_url(target)
+            show_receipt()
+            check('微信不接受异常的地址或会话',s,'manual',1,'check')
+        s=init(actual,url=wx_saved)
+        check('已有微信稿件保存',s,'waiting',1)
+        change_url(wx_saved.replace('789','234'))
+        show_receipt()
+        check('微信已知稿件不可换编号',s,'manual',1,'check')
+        check('微信主页不得匹配同名组合控件',init(wx_wrap,url='https://mp.weixin.qq.com/cgi-bin/home'),'manual')
         check('错误平台拒绝保存',init(save,expected='manual',url='http://127.0.0.1/__demo?platform=unknown'),'manual')
         assert not errors,errors
         print('PASS',len(checks),'offline Chrome draft checks,',len(expr),'preset routes')

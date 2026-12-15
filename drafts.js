@@ -39,7 +39,7 @@ function draftInPage({ key, phase, id, hosts }) {
     baijiahao: '.word-count-holder div',
     toutiao: '.footer-draft-save .footer-tip-save',
     zhihu: '.DraftStatusTip',
-    wechat: '.weui-desktop-toast,.weui-desktop-tips,.page_msg,.js_save_tips'
+    wechat: '.page_tips.success,.page_tips.error,.weui-desktop-toast,.weui-desktop-tips,.page_msg,.js_save_tips'
   }[key];
   const feedback = [
     '[role=status]', '[role=alert]', '[aria-live]', '.toast', '[class*=toast i]', '[class*=message i]',
@@ -147,9 +147,28 @@ function draftInPage({ key, phase, id, hosts }) {
       return next.href === old.href;
     });
     const zhihuDraft = key === 'zhihu' && old.pathname === '/write' && /^\/p\/\d+\/edit\/?$/.test(url.pathname);
-    if (old.origin !== url.origin || !(added || zhihuDraft)) return reply('manual', '编辑页地址已改变，请前往平台核对草稿');
+    // 微信首次保存时重写整个查询串。只接受同一登录会话、同一篇图文的指定转换。
+    // 分配文章编号本身不算成功，仍要求新保存回执和服务端的最终稿件回读。
+    const wxEditor = u => u.origin === 'https://mp.weixin.qq.com' && u.pathname === '/cgi-bin/appmsg' &&
+      !u.hash && !u.username && !u.password && u.searchParams.get('action') === 'edit' &&
+      u.searchParams.get('type') === '77' && /^media\/appmsg_edit(?:_v2)?$/.test(u.searchParams.get('t')) &&
+      /^\d+$/.test(u.searchParams.get('token')) &&
+      [...u.searchParams.keys()].every(k => u.searchParams.getAll(k).length === 1 &&
+        /^(?:action|t|type|isNew|createType|lang|token|appmsgid|reprint_confirm|timestamp)$/.test(k)) &&
+      ['timestamp','reprint_confirm','createType'].every(k => !u.searchParams.has(k) || /^\d+$/.test(u.searchParams.get(k)));
+    const wxDraft = key === 'wechat' && ctx.clicked && wxEditor(old) && wxEditor(url) &&
+      old.searchParams.get('token') === url.searchParams.get('token') &&
+      old.searchParams.get('lang') === url.searchParams.get('lang') &&
+      /^\d+$/.test(url.searchParams.get('appmsgid')) && !url.searchParams.has('isNew') &&
+      ((!old.searchParams.has('appmsgid') && old.searchParams.get('isNew') === '1') ||
+       old.searchParams.get('appmsgid') === url.searchParams.get('appmsgid'));
+    if (old.origin !== url.origin || !(added || zhihuDraft || wxDraft)) return reply('manual', '编辑页地址已改变，请前往平台核对草稿');
     ctx.createdHref = location.href;
-    if (!ctx.saved) return reply('waiting', '平台已更新编辑页地址，仍需等待保存提示');
+    if (!ctx.saved) {
+      const waiting = reply('waiting', '平台已更新编辑页地址，仍需等待保存提示');
+      if (wxDraft && !ctx.saving && !old.searchParams.has('appmsgid')) waiting.wechatCreated = true;
+      return waiting;
+    }
   }
   if (ctx.saved) return reply('saved', ctx.clicked ? '平台已确认保存草稿，请手动发布' : '平台已确认自动保存，请手动发布');
   if (ctx.clicked || ctx.saving || phase === 'check') return reply('waiting', '正在等待平台确认草稿，请勿重复点击');
@@ -165,22 +184,45 @@ function draftInPage({ key, phase, id, hosts }) {
   if (choices.length > 1) return reply('manual', '找到多个草稿按钮，请手动选择');
   const button = choices[0];
   if (!button) return reply('waiting', '未找到明确的存草稿按钮，正在等待平台自动保存');
-  if (button.matches(':disabled,[disabled]') || button.closest('[aria-disabled=true],[aria-busy=true],.disabled,.is-disabled,[class*=-disabled]') || getComputedStyle(button).pointerEvents === 'none') {
-    return reply('waiting', '存草稿按钮暂不可用，正在等待平台自动保存');
+  const refuse = () => reply('manual', '无法确认该控件仅保存草稿，请在平台手动保存');
+  let target = button;
+  if (button.querySelector(controls)) {
+    // 公众号工具栏用一个 span 包住唯一的原生按钮。只认这一个结构，不递归挑选。
+    const child = button.firstElementChild;
+    const article = url.origin === 'https://mp.weixin.qq.com' && url.pathname === '/cgi-bin/appmsg' &&
+      url.searchParams.get('action') === 'edit';
+    // 实际页面的五个字可能放在一个纯展示 span 里，不接受任何额外操作或隐藏文案。
+    const label = child?.firstElementChild;
+    // 只接受实测文字类 send_wording，绝不对按钮本身放宽 send 检查。
+    const plainLabel = label?.className === 'send_wording' && child.childNodes.length === 1 && label.tagName === 'SPAN' &&
+      label.getAttributeNames().every(k => k === 'class') && visible(label) &&
+      label.childNodes.length === 1 && label.firstChild.nodeType === 3 && !label.matches(controls) &&
+      normalize(label.textContent) === '保存为草稿';
+    if (key !== 'wechat' || !(demo || article) ||
+        !button.matches('.tool_bar > span#js_submit.btn.btn_input.btn_primary') ||
+        document.querySelectorAll('#js_submit').length !== 1 || button.closest('form') ||
+        button.children.length !== 1 || !child?.matches('button[type="button"]') ||
+        child.form || (child.children.length && !plainLabel) || !visible(child) ||
+        [button, child].some(el => normalize(el.innerText) !== '保存为草稿' ||
+          normalize(el.textContent) !== '保存为草稿' || el.hasAttribute('onclick') || el.hasAttribute('href'))) return refuse();
+    target = child;
   }
-  const meta = ['id','class','aria-label','title','name','value','data-action','onclick'].map(k => {
-    const value = button.getAttribute(k) || '';
-    // 微信旧版可能把“保存为草稿”命名为 js_submit，仍要求文案严格匹配且不是表单提交。
-    return key === 'wechat' && /^(id|class)$/.test(k) ? value.replace(/\bjs_submit\b/g, '') : value;
-  }).join(' ') + ' ' + button.textContent;
-  if (/发布|发送|投稿|提交|发表|群发|推送|验证|扫码|删除|清空|publish|submit|send|delete/i.test(meta) ||
-      (button.form && button.type !== 'button') || button.querySelector(controls) || button.hasAttribute('formaction') ||
-      !/^(?:#|javascript:\s*(?:void\(0\))?;?)?$/i.test(button.getAttribute('href') || '')) {
-    return reply('manual', '无法确认该控件仅保存草稿，请在平台手动保存');
+  for (const el of new Set([button, target])) {
+    if (el.matches(':disabled,[disabled]') || el.closest('[aria-disabled=true],[aria-busy=true],.disabled,.is-disabled,[class*=-disabled]') || getComputedStyle(el).pointerEvents === 'none') {
+      return reply('waiting', '存草稿按钮暂不可用，正在等待平台自动保存');
+    }
+    const meta = ['id','class','aria-label','title','name','value','data-action','onclick'].map(k => {
+      const value = el.getAttribute(k) || '';
+      // 仅外层兼容微信的 js_submit 标识，内层仍按完整属性检查。
+      return key === 'wechat' && el === button && /^(id|class)$/.test(k) ? value.replace(/\bjs_submit\b/g, '') : value;
+    }).join(' ') + ' ' + el.textContent;
+    if (/发布|发送|投稿|提交|发表|群发|推送|验证|扫码|删除|清空|publish|submit|send|delete/i.test(meta) ||
+        (el.form && el.type !== 'button') || el.hasAttribute('formaction') ||
+        !/^(?:#|javascript:\s*(?:void\(0\))?;?)?$/i.test(el.getAttribute('href') || '')) return refuse();
   }
   ctx.clicked = true;
   ctx.lastWrite = Date.now();
-  try { button.click(); }
+  try { target.click(); }
   catch (_) { return reply('manual', '草稿按钮响应不明，请先在平台核对'); }
   if (location.href === ctx.href) readFeedback(ctx);
   if (ctx.blocked) return reply('manual', '平台要求扫码或人工验证，请在编辑页处理');

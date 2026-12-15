@@ -36,13 +36,15 @@ function fixture(t, opt = {}) {
   }};
   const browser = vm.createContext({ window:{} });
   class CDP {
-    async pages() { return [page]; }
+    async pages() { return opt.pages || [page]; }
+    async openTab(url) { return opt.openTab(url); }
     async command() {
       calls.session++;
       return { cookies: [{ name: 'test', value: 'test' }] };
     }
     async evaluate(pg, expr) {
-      if (expr.includes('function inspect(')) return vm.runInNewContext(expr, { document, location: { href: calls.upload && opt.navigatedTo || page.url }, URL });
+      if (expr.includes('function checkEmpty(')) return {empty:true};
+      if (expr.includes('function inspect(')) return vm.runInNewContext(expr, { document, location: { href: calls.upload && opt.navigatedTo || pg.url }, URL });
       if (expr.includes('wx.commonData')) return { token: '101', href: page.url, ticket: String(calls.session) };
       if (expr.includes('var titleCE=')) { calls.clear++; return {}; }
       if (expr.includes('var T=')) {
@@ -174,5 +176,74 @@ test('部分图片已上传时，粘贴回退仍须核对全部正文配图', as
     assert.match(f.browser.window.__glMediaPool[second.url], /^data:image\/png;base64,/);
     if (restored) assert.match(result.detail, /核对 2 张/);
     else assert.match(result.reason, /配图校验失败.*1\/2/);
+  }
+});
+
+const home = token => ({ id:'home'+token, url:'https://mp.weixin.qq.com/cgi-bin/home?t=home/index&token='+token });
+test('微信重新登录后不沿用旧会话的编辑器，即使旧页面排在前面', async t => {
+  const old = {id:'previous',url:editor};
+  const current = {id:'active',url:editor.replace('101','202')};
+  const pages = [old,home(202)];
+  const {context,task} = fixture(t,{pages});
+  const pick = () => context.pageFor(task.platform,true,true);
+  assert.equal((await pick()).id,'home202');
+  pages.push(current);
+  assert.equal((await pick()).id,'active');
+  pages.push(home(101));
+  await assert.rejects(pick(), /多个.*会话/);
+  pages.splice(1,1);
+  pages.pop();
+  await assert.rejects(pick(), /多个.*会话/);
+});
+test('微信草稿只认本次会话的图文编辑器，不能写入登录页或错误重定向', async t => {
+  for (const [url,msg] of [['https://mp.weixin.qq.com/',/登录/],[editor,/会话/]]) {
+    const pages=[home(202)];
+    const f=fixture(t,{pages, openTab(link) {
+      assert.equal(new URL(link).searchParams.get('token'),'202');
+      pages.unshift({id:'next',url});
+      return 'next';
+    }});
+    await assert.rejects(f.context.selectDraftEditor(f.task,pages[0],PF.pBy('wechat'),true,()=>{}),msg);
+    assert.equal(f.calls.upload+f.calls.fill,0);
+  }
+});
+
+test('微信新草稿回执丢失，须草稿箱同编号同标题且正文复核通过，不重复保存',async t=>{
+  const f=fixture(t);
+  const page={id:'ours',url:'https://mp.weixin.qq.com/cgi-bin/appmsg?t=media/appmsg_edit&action=edit&type=77&appmsgid=725&token=101&lang=zh_CN'};
+  const task={...f.task,title:'存稿测试 1215',delivery:'draft',id:'one'};
+  const draftTabs=vm.runInContext('draftTabs',f.context);
+  draftTabs.set(task.id,{id:page.id,task});
+  const client=vm.runInContext('cdp',f.context);
+  for(const scenario of ['ok','wrong-id','spacing','wrong-title','edited','navigated','error','no-id','old-draft','active']){
+    let list=null,save=0,reads=0,opened=0,closed=0;
+    client.pages=async()=>[page,...(list?[list]:[])];
+    client.browserCommand=async(method,options)=>{
+      assert.equal(method,'Target.createTarget');
+      assert.equal(options.background,true);
+      assert.equal(new URL(options.url).searchParams.get('action'),'list_card');
+      opened++;
+      list={id:'draft-list',url:options.url};
+      return {targetId:list.id};
+    };
+    client.closeTab=async id=>{assert.equal(id,'draft-list');closed++;};
+    client.evaluate=async(pg,expr)=>{
+      if(pg.id==='draft-list'){
+        if(expr.includes('document.visibilityState'))return scenario!=='active';
+        const title={getBoundingClientRect:rect,innerText:scenario==='wrong-title'?'同名的另一篇':task.title.replace(' ',scenario==='spacing'?'  ':'\xa0')};
+        const card={getAttribute:()=>scenario==='wrong-id'?'726':'725',getBoundingClientRect:rect,querySelector:()=>title};
+        const document={readyState:'complete',querySelectorAll:()=>[card]};
+        return vm.runInNewContext(expr,{document,location:{href:scenario==='navigated'?pg.url+'#other':pg.url}});
+      }
+      if(expr.includes('function fillInEditor('))return {verified:++reads===1||scenario!=='edited'};
+      if(expr.includes('"phase":"save"'))save++;
+      if(scenario==='error'&&opened)return {state:'failed',reason:'保存失败'};
+      return {state:'waiting',clicked:true,wechatCreated:!['no-id','old-draft'].includes(scenario)};
+    };
+    const result=await f.context.savePlatformDraft(task,page,PF.pBy('wechat'),{id:'draft'},()=>{});
+    assert.equal(save,1,scenario);
+    assert.equal(result.ok,['ok','active'].includes(scenario),scenario);
+    assert.equal(opened,['no-id','old-draft'].includes(scenario)?0:1,scenario);
+    assert.equal(closed,scenario==='active'?0:opened,scenario);
   }
 });

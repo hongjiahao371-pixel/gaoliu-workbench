@@ -68,7 +68,7 @@ async function start(t, { settings = {}, tasks = [] } = {}) {
           if (editor.pause) await new Promise(resolve => { editor.resume = resolve; });
           if (editor.disconnect) throw new Error('模拟保存时断开');
           return editor.save;
-        case 'check': return editor.check;
+        case 'check': return editor.onCheck?.() || editor.check;
         default:
           unexpected.push(String(expr).slice(0, 70));
           throw new Error('未模拟操作');
@@ -328,4 +328,31 @@ test('草稿需有平台回执才标记保存，同时保留最终排版提示',
   assert.match(disk()[0].note, /^排版待核对，加粗保留 2\/3/);
   assert.equal(actions().filter(a => a === 'save').length, 1);
   await api('publish', { id:'a', confirm:true }, 409);
+});
+
+test('知乎慢回执只查一次保存动作，不凭编辑地址判定成功',async t=>{
+  const {api,disk,editor,pages,tab,actions}=await start(t);
+  pages.push(tab('zhihu'));
+  let polls=0;
+  editor.onCheck=()=>++polls===24 ? {state:'saved'} : {state:'waiting'};
+  await api('tasks',{tasks:[sample('a','zhihu')]});
+  assert.equal(disk()[0].status,'draft_saved');
+  assert.equal(actions().filter(x=>x==='save').length,1);
+  assert.equal(polls,24);
+});
+test('知乎没有回执且原标签关闭时只去文章草稿列表，不写入或重推',async t=>{
+  const {api,disk,editor,pages,tab,actions}=await start(t);
+  pages.push(tab('zhihu'));
+  editor.check={state:'waiting'};
+  await api('tasks',{tasks:[sample('a','zhihu')]});
+  assert.equal(disk()[0].status,'draft_unknown');
+  assert.match(disk()[0].note,/「文章」列表/);
+  pages.pop();
+  const opened=[];
+  editor.newTab=url=>{opened.push(url);return 'list'};
+  assert.equal((await api('task-focus',{id:'a'})).draftList,true);
+  assert.deepEqual(opened,['https://www.zhihu.com/creator/manage/creation/draft?type=article']);
+  assert.equal(actions().filter(x=>x==='fill').length,1);
+  assert.equal(actions().filter(x=>x==='save').length,1);
+  assert.equal(disk()[0].status,'draft_unknown');
 });
