@@ -106,6 +106,13 @@ def run(url, data):
         receipt = page.locator('#pushResultBody')
         expect(receipt).to_contain_text('1 个已存草稿 · 1 个待核对 · 2 个仅填入')
         page.wait_for_function('!isPushing')
+        for item in ('封面', '排版和封面'):
+            badge, action = page.evaluate("""item => {
+                const note = item+'待核对，检查平台预览';
+                return [statusPill({status:'draft_saved',note}), draftAction(note)];
+            }""", item)
+            assert f'已存草稿 · {item}待核对' in badge and 'pill warn' in badge
+            assert action == f'去核对{item} ↗'
         assert "已存草稿 · 排版待核对" in page.evaluate(
             "()=>statusPill({status:'draft_saved',note:'排版待核对，加粗保留 2/3'})")
         assert len(starts) == 1 and len(starts[0]) == len(MODES), starts
@@ -142,6 +149,19 @@ def run(url, data):
         filter_rows('待我发布', 1)
         expect(ledger.locator('tbody')).to_contain_text('微信公众号')
         expect(ledger.locator('[data-act="task-retry"]')).to_have_count(0)
+        # 历史任务仍保留旧主题，复制到公众号时同样需要转换渐变，原记录保持不变。
+        original = '<p style="background:linear-gradient(transparent 50%,#ffb700 50%)">高亮正文</p>'
+        page.evaluate("""html => {
+            state.tasks.find(t => t.platform==='wechat').bodyHtml=html;
+            window.realCopy=copyRich;
+            window.copyRich=async value => {window.copied=value};
+        }""", original)
+        ledger.locator('[data-act="task-copy"]').click()
+        copied = page.evaluate('window.copied')
+        assert 'gradient' not in copied and 'background-color:#ffb700' in copied and '高亮正文' in copied, copied
+        assert page.evaluate("state.tasks.find(t => t.platform==='wechat').bodyHtml") == original
+        page.evaluate('window.copyRich=window.realCopy')
+        print('OK 从台账复制旧公众号任务时兼容高亮且不修改原始记录')
         ledger.locator('[data-act="task-done"]').click()
         expect(ledger.locator('tbody tr')).to_have_count(0)
         assert len(dialogs) == 1 and '手动发布' in dialogs[0], dialogs

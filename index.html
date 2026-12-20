@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>稿流 · 自媒体工作台</title>
-<script src="/formatter.js?v=20261212b"></script>
+<script src="/formatter.js?v=20261219"></script>
 <style>
   :root{
     --bg:#f3f6f4;
@@ -1174,7 +1174,7 @@
         <span class="ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1Z"/></svg></span>
         账号与设置
       </div>
-      <div class="ver"><span>v2.5.4 · NAS 工作台</span></div>
+      <div class="ver"><span>v2.5.5 · NAS 工作台</span></div>
     </div>
   </aside>
   <div class="main">
@@ -2290,24 +2290,38 @@ function download(name,content,type){var b=new Blob([content],{type:type||'text/
 
 /* ================= 状态轮询 ================= */
 var acctSig='',taskSig='',tabSig='';
-var pollSequence=0;
+// 慢响应时跳过本轮定时刷新，避免每隔 6 秒就让上一轮失效。操作后的主动刷新仍优先。
+var pollRequest=null;
+function pollOnTimer(){if(!pollRequest)return poll();}
 async function poll(){
-  var seq=++pollSequence;
-  var s=await api('/api/status');
-  if(seq!==pollSequence)return;
+  if(exitingAccount)return;
+  if(pollRequest)pollRequest.abort();
+  var request=pollRequest=new AbortController();
+  var timer=setTimeout(function(){request.abort();},30000);
+  try{await readStatus(request);}
+  finally{
+    clearTimeout(timer);
+    if(request===pollRequest)pollRequest=null;
+  }
+}
+async function readStatus(request){
+  var scope=tabDraftKey,oldTasks=state.tasks,oldRevision=tasksRevision,oldAccounts=accounts,oldJob=lastPushJob;
+  function stale(){return exitingAccount||scope!==tabDraftKey||request!==pollRequest;}
+  var opt={signal:request.signal};
+  var s=await api('/api/status',opt);
+  if(stale())return;
   if(!s.ok){
     conn={offline:true};paintConn();
     return;
   }
   var needTasks=!tasksRevision||tasksRevision!==s.tasksRevision;
-  var responses=await Promise.all([api('/api/accounts'),needTasks?api('/api/tasks'):null]);
-  if(seq!==pollSequence)return;
-  conn=s;
-  if(!isPushing){
+  var responses=await Promise.all([api('/api/accounts',opt),needTasks?api('/api/tasks',opt):null]);
+  if(stale())return;
+  if(!isPushing&&oldJob===lastPushJob){
     if(s.activeJob)lastPushJob=s.activeJob;
     else if(lastPushJob&&lastPushJob.status==='running'){
-      var progress=await api('/api/push-progress?jobId='+encodeURIComponent(lastPushJob.id));
-      if(seq!==pollSequence||isPushing)return;
+      var progress=await api('/api/push-progress?jobId='+encodeURIComponent(lastPushJob.id),opt);
+      if(stale()||isPushing||oldJob!==lastPushJob)return;
       lastPushJob=progress.ok?progress.job:null;
     }
     if(!$('pushResultModal').classList.contains('hidden')){
@@ -2315,9 +2329,13 @@ async function poll(){
       else $('pushResultModal').classList.add('hidden');
     }
   }
+  conn=s;
   var a=responses[0],t=responses[1];
-  if(a.ok)accounts=a.accounts||{};
-  if(t&&t.ok&&Array.isArray(t.tasks)){state.tasks=t.tasks;tasksRevision=t.tasksRevision;}
+  if(a.ok&&accounts===oldAccounts)accounts=a.accounts||{};
+  // 手动标记、清空台账和推送回执均可能先于慢请求返回，部分操作只替换列表。
+  if(t&&t.ok&&Array.isArray(t.tasks)&&state.tasks===oldTasks&&tasksRevision===oldRevision){
+    state.tasks=t.tasks;tasksRevision=t.tasksRevision;
+  }
   paintConn();
   var as=JSON.stringify(accounts,function(k,v){return k==='syncedAt'?undefined:v;});
   var ts=tasksRevision,tbs=(conn.platformTabs||[]).join(',');
@@ -3247,8 +3265,16 @@ function viewDocs(){
     '<button class="btn" data-act="doc-demo">填入示例稿</button></div>'+list+'</div>';
 }
 
+function draftReview(note){
+  var m=/^(排版和封面|排版|封面)待核对/.exec(note||'');
+  return m?m[1]:'';
+}
+function draftAction(note){
+  var review=draftReview(note);
+  return review?'去核对'+review+' ↗':'去手动发布 ↗';
+}
 function statusPill(t){
-  if(t.status==='draft_saved'&&/^排版待核对/.test(t.note||''))return '<span class="pill warn">已存草稿 · 排版待核对</span>';
+  if(t.status==='draft_saved'&&draftReview(t.note))return '<span class="pill warn">已存草稿 · '+draftReview(t.note)+'待核对</span>';
   if(t.status==='draft_saved')return '<span class="pill ok">已存草稿 · 待我发布</span>';
   if(t.status==='draft_unknown')return '<span class="pill warn">草稿待核对</span>';
   if(t.status==='published')return '<span class="pill ok">已发布（读到成功提示）</span>';
@@ -3277,7 +3303,7 @@ function viewDispatch(){
     return '<tr><td style="max-width:240px"><div class="ledger-title"><b>'+esc(title)+'</b><small>'+fmt(t.createdAt)+'</small></div></td>'+
       '<td><span class="row" style="gap:6px;flex-wrap:nowrap"><span class="mini-picon" style="background:'+p.color+'">'+esc(p.icon)+'</span>'+esc(p.name)+'</span></td>'+
       '<td>'+statusPill(t)+'</td><td><div class="ledger-note">'+detail+'</div></td><td><div class="row ledger-actions">'+
-      (t.delivery==='draft'&&t.status==='pending'?'':action('open',saved?(/^排版待核对/.test(note)?'去核对排版 ↗':'去手动发布 ↗'):unknown?'去核对 ↗':'打开页面',saved||unknown))+
+      (t.delivery==='draft'&&t.status==='pending'?'':action('open',saved?draftAction(note):unknown?'去核对 ↗':'打开页面',saved||unknown))+
       (t.status==='published'?'':action('done',t.status==='done'?'撤销标记':'标记已发'))+
       action('copy','复制')+(t.status==='pending'||t.status==='filled'?action('retry',t.delivery==='draft'?'重试存草稿':'重新填入'):'')+
       '</div></td></tr>';
@@ -4197,7 +4223,10 @@ document.addEventListener('click',async function(e){
     else if(a==='task-copy'){
       var tc=state.tasks.filter(function(x){return x.id===id;})[0];
       if(tc){
-        if(pBy(tc.platform).format==='rich'&&tc.bodyHtml)await copyRich(tc.bodyHtml,tc.body||'');
+        if(pBy(tc.platform).format==='rich'&&tc.bodyHtml){
+          var html=tc.platform==='wechat'?FMT.wechatSafeHtml(tc.bodyHtml):tc.bodyHtml;
+          await copyRich(html,tc.body||'');
+        }
         else copyText(tc.body||'');
       }
     }
@@ -4820,7 +4849,7 @@ function renderPushProgressModal(job,forceOpen){
     var badge=inProgress?'<span class="pill warn">进行中</span>':queued?'<span class="pill">排队中</span>':
       o==='filled'?'<span class="pill ok">已填入编辑器</span>':o==='draft_saved'||o==='draft_unknown'?statusPill({status:o,note:it.detail}):'<span class="pill bad">未完成</span>';
     var msg=inProgress||queued?it.step:(it.detail||it.step||'请到分发台账查看');
-    var action=o==='draft_saved'?(/^排版待核对/.test(it.detail||'')?'去核对排版 ↗':'去手动发布 ↗'):o==='draft_unknown'?'去核对 ↗':'查看编辑器 ↗';
+    var action=o==='draft_saved'?draftAction(it.detail):o==='draft_unknown'?'去核对 ↗':'查看编辑器 ↗';
     return '<div class="receipt"><span class="picon" style="background:'+p.color+'">'+esc(p.icon)+'</span>'+
       '<div class="grow"><strong>'+esc(p.name)+'</strong>'+badge+
       '<div class="summary">'+esc(msg||'等待处理')+'</div></div>'+
@@ -4993,7 +5022,7 @@ $('mNext').onclick=async function(){
   if(real.length){real.forEach(function(k){wbSelected[k]=true;});}
   else{orderedPlatforms().slice(0,6).forEach(function(p){wbSelected[p.key]=true;});}
   render();
-  setInterval(poll,6000);
+  setInterval(pollOnTimer,6000);
 })();
 </script>
 </body>

@@ -213,11 +213,35 @@ for (const [name, response] of [
   });
 }
 
+test('重启或还原备份后的历史进度提示改为已中断，保留状态并阻止自动重推', async t => {
+  const tasks = [
+    { ...sample(), status:'draft_unknown', updatedAt:1234, note:'正在写入平台，保存结果待核对，请勿重复推送' },
+    { ...sample('b','baijiahao'), status:'pending', note:'任务已接收，如中断请先核对平台再手动重试' },
+    { ...sample('c'), status:'draft_unknown', note:'请检查封面' }
+  ];
+  const { api, actions, disk } = await start(t, { tasks });
+  const loaded = (await api('tasks')).tasks;
+  assert.match(loaded[0].note, /已中断.*勿重复推送/);
+  assert.match(loaded[1].note, /已中断.*手动重试/);
+  assert.deepEqual(loaded.map((t,i) => i<2 ? {...t,note:tasks[i].note} : t), tasks);
+  const { store, revision } = await api('store');
+  assert.deepEqual(store.tasks, loaded);
+  assert.deepEqual(disk(), tasks);
+  await api('syncnow', {});
+  await api('tasks', { retryId:'a' }, 409);
+  const restored = await api('backup/import', { docs:[], tasks, revision });
+  assert.deepEqual(restored.store.tasks, loaded);
+  await api('syncnow', {});
+  assert.deepEqual(disk(), loaded);
+  assert.equal(actions().includes('fill'), false);
+});
+
 test('草稿保存中保持编辑器锁，完成后可切回原标签；原标签关闭时不会跳到同平台另一稿件', async t => {
   const { api, disk, editor, pages, tab, calls } = await start(t);
   editor.pause = true;
   const { jobId } = await api('tasks/start', { tasks:[sample()] });
   assert.equal(disk()[0].status, 'draft_unknown');
+  assert.match((await api('tasks')).tasks[0].note, /^正在写入平台/);
   assert.equal((await api('status')).busy, true);
   await api('tasks', { tasks:[sample('b')] }, 409);
   await api('task-status', { id:'a', status:'done' }, 409);
@@ -318,6 +342,21 @@ test('原标签在聚焦前恢复旧稿时，上传图片和写入前即停止',
   await api('tasks',{tasks:[sample()]});
   assert.deepEqual(actions(),['guard','guard']);
   assert.equal(disk()[0].status,'pending');
+});
+
+test('封面缺失时保留草稿回执，突出待核对项，不触发重推', async t => {
+  const { api, editor, disk, actions } = await start(t);
+  for (const layoutWarning of ['', '加粗保留 2/3']) {
+    editor.readbacks = [{verified:true}, {verified:true,layoutWarning}];
+    const task = {...sample(layoutWarning ? 'c' : 'b'),coverFile:'missing.png'};
+    await api('tasks', {tasks:[task]});
+    const result = disk()[0];
+    assert.equal(result.status, 'draft_saved');
+    assert.match(result.note,layoutWarning ? /^排版和封面待核对，加粗保留 2\/3/ : /^封面待核对/);
+    assert.match(result.note,/封面文件已缺失/);
+    await api('tasks',{retryId:task.id},409);
+  }
+  assert.equal(actions().filter(a=>a==='save').length,2);
 });
 
 test('草稿需有平台回执才标记保存，同时保留最终排版提示', async t => {

@@ -54,6 +54,29 @@ const doc = {title:'标题分离',author:'作者甲',summary:'测试摘要',tags
   raw:['# 标题分离','## 公众号排版分析','正文**强调**。','### 细节','> 关键引用','1. 第一项\n2. 第二项',
     '![图注](/api/media/demo.jpg)','| 年份 | 结果 |\n|---|---|\n|2026|完整|','```js\n  console.log(2)\n\n\n  done()\n```','---'].join('\n\n')};
 
+test('公众号预览、复制和成稿只把渐变高亮改成纯色，保留主题、正文和其他站排版', () => {
+  const grad = 'linear-gradient(rgba(0, 0, 0, 0) 50%, rgb(209, 250, 229) 50%)';
+  const strongCss = 'font-weight:700;color:#111827;background-image:' + grad;
+  const opts = {theme:'marker',customThemes:[{key:'marker',blueprints:{strongCss}}]};
+  const wx = P.pBy('wechat'), other = P.pBy('zhihu');
+  const article = {title:'高亮测试',raw:'段落**强调**。\n\n![图](/api/media/demo.png)'};
+  const result = F.generate(article,wx,opts);
+  function check(html) {
+    assert.match(html, /<strong style="font-weight:700;color:#111827;background-color:rgb\(209, 250, 229\)">强调/);
+    assert.match(html, /<img src="\/api\/media\/demo.png"/);
+    assert.doesNotMatch(html,/gradient\(/);
+    assert.equal(F.wechatSafeHtml(html),html);
+  }
+  check(result.bodyHtml);
+  check(F.renderHtml(F.parseMarkdown(result.source),wx,'','',opts.theme,{copyMeta:true}));
+  F.editRichResult(result,result.source.replace('段落','改后'),wx,opts);
+  check(result.bodyHtml);
+  assert.ok(F.generate(article,other,opts).bodyHtml.includes(grad));
+  assert.ok(F.renderHtml(F.parseMarkdown(article.raw),null,'','',opts.theme).includes(grad));
+  const sample = '<p title="文字 style=\'background:linear-gradient(#fff,#000)\'" style="background-color:#eee;background-image:' + grad + ';padding:2px">CSS ' + grad + '</p>';
+  assert.equal(F.wechatSafeHtml(sample),sample.replace('background-image:' + grad,''));
+});
+
 test('21 个渠道按输入格式生成，复刻主题用于全部富文本渠道，Markdown 与纯文本分别适配', () => {
   const count={rich:0,markdown:0,plain:0};
   for(const p of P.PLATFORMS) {

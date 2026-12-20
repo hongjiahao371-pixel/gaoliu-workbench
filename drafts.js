@@ -39,6 +39,7 @@ function draftInPage({ key, phase, id, hosts }) {
     baijiahao: '.word-count-holder div',
     toutiao: '.footer-draft-save .footer-tip-save',
     zhihu: '.DraftStatusTip',
+    smzdm: '.foot-main .status',
     wechat: '.page_tips.success,.page_tips.error,.weui-desktop-toast,.weui-desktop-tips,.page_msg,.js_save_tips'
   }[key];
   const feedback = [
@@ -170,7 +171,9 @@ function draftInPage({ key, phase, id, hosts }) {
       return waiting;
     }
   }
-  if (ctx.saved) return reply('saved', ctx.clicked ? '平台已确认保存草稿，请手动发布' : '平台已确认自动保存，请手动发布');
+  // 百家号页脚的「已保存」只代表当前编辑缓存，必须显式存草稿才会进入作品管理。
+  if (ctx.saved && (key !== 'baijiahao' || ctx.clicked))
+    return reply('saved', ctx.clicked ? '平台已确认保存草稿，请手动发布' : '平台已确认自动保存，请手动发布');
   if (ctx.clicked || ctx.saving || phase === 'check') return reply('waiting', '正在等待平台确认草稿，请勿重复点击');
   if ([...document.querySelectorAll(dialog)].some(visible)) return reply('manual', '编辑页有弹窗，请先手动处理');
 
@@ -207,12 +210,23 @@ function draftInPage({ key, phase, id, hosts }) {
           normalize(el.textContent) !== '保存为草稿' || el.hasAttribute('onclick') || el.hasAttribute('href'))) return refuse();
     target = child;
   }
+  // 小黑盒草稿按钮的类名前缀与发布按钮相同。仅对实测的独立存稿控件
+  // 忽略这个完整类名，其他属性、表单和站点继续走原有检查。
+  const heyboxSave = key === 'xiaoheihe' && url.origin === 'https://creator.xiaoheihe.cn' &&
+    /^\/creator\/editor\/draft\/article\/[\w-]+\/?$/.test(url.pathname) &&
+    target === button && button.matches('.cpt-editor__publish > button.editor-publish__save-draft') &&
+    button.className === 'editor-publish__save-draft' && !button.form && !button.closest('form') &&
+    document.querySelectorAll('.editor-publish__save-draft').length === 1 &&
+    normalize(button.textContent) === '保存草稿' && button.getAttributeNames().every(k => k === 'class') &&
+    [...button.querySelectorAll('*')].every(n => n.matches('svg,path') &&
+      n.getAttributeNames().every(k => /^(?:width|height|viewBox|fill|xmlns|fill-rule|clip-rule|d)$/.test(k)));
   for (const el of new Set([button, target])) {
     if (el.matches(':disabled,[disabled]') || el.closest('[aria-disabled=true],[aria-busy=true],.disabled,.is-disabled,[class*=-disabled]') || getComputedStyle(el).pointerEvents === 'none') {
       return reply('waiting', '存草稿按钮暂不可用，正在等待平台自动保存');
     }
     const meta = ['id','class','aria-label','title','name','value','data-action','onclick'].map(k => {
       const value = el.getAttribute(k) || '';
+      if (heyboxSave && k === 'class') return '';
       // 仅外层兼容微信的 js_submit 标识，内层仍按完整属性检查。
       return key === 'wechat' && el === button && /^(id|class)$/.test(k) ? value.replace(/\bjs_submit\b/g, '') : value;
     }).join(' ') + ' ' + el.textContent;
@@ -221,6 +235,7 @@ function draftInPage({ key, phase, id, hosts }) {
         !/^(?:#|javascript:\s*(?:void\(0\))?;?)?$/i.test(el.getAttribute('href') || '')) return refuse();
   }
   ctx.clicked = true;
+  ctx.saved = false;
   ctx.lastWrite = Date.now();
   try { target.click(); }
   catch (_) { return reply('manual', '草稿按钮响应不明，请先在平台核对'); }

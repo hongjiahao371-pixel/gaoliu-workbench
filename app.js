@@ -76,9 +76,22 @@ function normalizeSettings(previous, patch) {
   settings.ai = mergeAi({ ...DEFAULT_SETTINGS.ai, ...previous?.ai }, patch?.ai);
   return settings;
 }
+const WRITING_NOTE = '正在写入平台，保存结果待核对，请勿重复推送';
+const QUEUED_NOTE = '任务已接收，如中断请先核对平台再手动重试';
+// 内存队列不会随台账恢复。仅替换旧进度提示，保留任务状态、时间与人工核对记录。
+function restoredTasks(tasks) {
+  return tasks.map(t => {
+    if (t.status === 'draft_unknown' && t.note === WRITING_NOTE)
+      return { ...t, note:'上次写入已中断，保存结果未知，请先核对平台草稿箱，勿重复推送' };
+    if (t.status === 'pending' && t.note === QUEUED_NOTE)
+      return { ...t, note:'上次分发已中断，未收到处理结果，请先核对平台再手动重试' };
+    return t;
+  });
+}
 const initial = load(F_STORE, {});
 checkCollections(initial);
 let store = { docs:[], tasks:[], topics:[], materials:[], schedule:[], ...initial, settings:normalizeSettings({}, initial.settings) };
+store.tasks = restoredTasks(store.tasks);
 function checkRevision(b) {
   if (!b.revision || b.revision !== editableRevision(store)) {
     throw invalid('稿件或设置已有更新。请先导出本页副本，再刷新并核对修改。', 409);
@@ -227,7 +240,10 @@ function restoreBackup(parsed, fromFile) {
   for (const key of collections) if (parsed[key]) next[key] = parsed[key];
   if (parsed.settings) next.settings = normalizeSettings(fromFile ? {} : store.settings, parsed.settings);
   createBackup('pre_restore');
-  if (parsed.tasks) compactTasksInPlace(next.tasks);
+  if (parsed.tasks) {
+    next.tasks = restoredTasks(next.tasks);
+    compactTasksInPlace(next.tasks);
+  }
   if (parsed.rules) save(F_RULES, parsed.rules);
   try { commitStore(next); }
   catch (err) {
@@ -1247,44 +1263,93 @@ async function uploadCoverForPlatform(page, key, cov, rule, onStep) {
 
   // 若用户在设置页手动点选校准了封面控件，优先尝试用户规则
   const customSel = rules[key] && rules[key].coverInput;
-  if (customSel) {
+  if (customSel && key !== 'zhihu') {
     try {
       const cf = await cdp.setFileInputFiles(page, [customSel], [cov.filePath], { preferLast: true });
-      if (cf && cf.ok) return { ok: true, detail: '封面：已按自定义校准控件上传' };
+      if (cf && cf.ok) return { ok:false, reason:'已通过校准控件选择文件，请核对封面预览' };
     } catch (e) {}
   }
 
-  // 1) 知乎：编辑页直接存在 .UploadPicture-input
+  // 小黑盒文章页未发现可核对的独立封面。不能把封面传给正文上传框。
+  if (key === 'xiaoheihe') return { ok:false, reason:'请在小黑盒草稿箱中手动核对封面' };
+
+  // 1) 知乎：正文、头像也用 zhimg。只认同一篇编辑页的封面区新出现的远端预览。
   if (key === 'zhihu') {
-    const cf = await cdp.setFileInputFiles(page, ['input.UploadPicture-input[type="file"]', '.UploadPicture-wrapper input[type="file"]'], [cov.filePath]);
+    function readCover() {
+      if (location.origin !== 'https://zhuanlan.zhihu.com' || !/^\/(?:write|p\/\d+\/edit)\/?$/.test(location.pathname)) return null;
+      const sources = [], visible = [];
+      for (const img of document.querySelectorAll('.UploadPicture-wrapper img, .WriteIndex-titleImage img, div:has(> label.UploadPicture-wrapper > input.UploadPicture-input) img')) {
+        if (img.closest('.public-DraftEditor-content,.DraftEditor-root,[contenteditable=true],[role=dialog],.Modal')) continue;
+        const src = img.currentSrc || img.src;
+        if (!src) continue;
+        const url = new URL(src, location.href);
+        if (url.protocol !== 'https:' || !(url.hostname === 'pic-private.zhihu.com' || /(^|\.)zhimg\.com$/i.test(url.hostname))) continue;
+        // 旧图可能还在加载或换签名。基线也记录这些地址，忽略查询参数。
+        sources.push(url.pathname);
+        const rect = img.getBoundingClientRect();
+        if (img.complete && img.naturalWidth > 0 && rect.width > 0 && rect.height > 0 &&
+            !img.closest('[hidden],[aria-hidden=true]') && img.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))
+          visible.push(url.pathname);
+      }
+      return { document:performance.timeOrigin, path:location.pathname, sources, visible };
+    }
+    const read = () => cdp.evaluate(page, '(' + readCover.toString() + ')()', 3000).catch(() => null);
+    const before = await read();
+    if (!before) return { ok:false, reason:'无法核对知乎封面区，请在编辑页手动选择封面' };
+    const selectors = ['input.UploadPicture-input[type="file"]', '.UploadPicture-wrapper input[type="file"]'];
+    if (customSel) selectors.unshift(customSel);
+    const cf = await cdp.setFileInputFiles(page, selectors, [cov.filePath], { preferLast:!!customSel });
     if (!cf || !cf.ok) return { ok: false, reason: '未找到知乎封面上传控件' };
     for (let i = 0; i < 14; i++) {
       await sleep(500);
-      const done = await cdp.evaluate(page, '(function(){' +
-        'var w=document.querySelector(".UploadPicture-wrapper, .WriteIndex-titleInput ~ *");' +
-        'var img=document.querySelector(".UploadPicture-wrapper img, .WriteIndex-titleImage img, img[src*=zhimg]");' +
-        'return !!(img && img.src && img.naturalWidth > 0);' +
-        '})()', 3000).catch(function () { return false; });
-      if (done) return { ok: true, detail: '封面：已自动上传到知乎' };
+      const state = await read();
+      if (!state || state.document !== before.document || state.path !== before.path) break;
+      if (state.visible.length === 1 && !before.sources.includes(state.visible[0]))
+        return { ok:true, detail:'封面：知乎封面区已显示新图' };
     }
-    return { ok: true, detail: '封面：已提交上传到知乎' };
+    return { ok:false, reason:'已选择文件，尚未确认知乎封面更新，请在编辑页核对' };
   }
 
-  // 2) 今日头条：先重置或点替换 -> 打开封面弹窗 -> 传图 -> 点确定
+  // 只读封面预览。不要将关闭弹窗、点击确定或旧图换签名视为更新。
+  function inspectCover(selector) {
+    const sources = [], visible = [];
+    for (const el of document.querySelectorAll(selector)) {
+      if (el.closest('[contenteditable=true],[role=dialog],.el-dialog,.cheetah-modal')) continue;
+      const src = el.currentSrc || el.src || '';
+      if (!/^https:\/\//i.test(src)) continue;
+      const path = new URL(src).pathname;
+      sources.push(path);
+      if (el.complete && el.naturalWidth > 0 && el.getBoundingClientRect().width > 0 &&
+          !el.closest('[hidden],[aria-hidden=true]') && el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))
+        visible.push(path);
+    }
+    return { doc:performance.timeOrigin, path:location.origin + location.pathname + location.hash, sources, visible };
+  }
+  const readPreview = selector => cdp.evaluate(page, '(' + inspectCover.toString() + ')(' + JSON.stringify(selector) + ')', 3000).catch(() => null);
+  async function confirmPreview(selector, before, name) {
+    for (let i = 0; before && i < 6; i++) {
+      const after = await readPreview(selector);
+      if (!after || after.doc !== before.doc || after.path !== before.path) break;
+      if (after.visible.length === 1 && !before.sources.includes(after.visible[0]))
+        return {ok:true, detail:'封面：' + name + '封面区已显示新图'};
+      await sleep(350);
+    }
+    return {ok:false, reason:'尚未确认' + name + '封面更新，请在编辑页核对'};
+  }
+
+  // 2) 今日头条：保留已有封面，只有空的封面区才打开上传弹窗。
   if (key === 'toutiao') {
+    const selector = '.article-cover-images img, .article-cover img';
+    const baseline = await readPreview(selector);
+    if (!baseline) return {ok:false, reason:'无法核对原封面，请在编辑页手动选择'};
     const prep = await cdp.evaluate(page, '(async function(){' +
       'var radios=Array.from(document.querySelectorAll(".article-cover label.byte-radio"));' +
-      'var noneR=radios.find(function(el){return (el.innerText||"").trim()==="无封面";});' +
       'var single=radios.find(function(el){return (el.innerText||"").trim()==="单图";});' +
-      // 若已有旧封面（没有 .article-cover-add），先切「无封面」再切回「单图」清出干净的 .article-cover-add（避开隐藏的 hover 菜单）
+      'if(document.querySelector(".article-cover-images img, .article-cover img")) return {ok:true,autoFilled:true};' +
       'var trigger=document.querySelector(".article-cover-add");' +
-      'if(!trigger){' +
-        'if(noneR){noneR.click();await new Promise(function(r){setTimeout(r,300);});}' +
-        'if(single){single.click();await new Promise(function(r){setTimeout(r,450);});}' +
-        'trigger=document.querySelector(".article-cover-add");' +
-      '} else if(single){' +
+      'if(single){' +
         'single.click();await new Promise(function(r){setTimeout(r,260);});' +
-        'trigger=document.querySelector(".article-cover-add")||trigger;' +
+        'trigger=document.querySelector(".article-cover-add");' +
       '}' +
       'if(!trigger){' +
         'var autoCov=document.querySelector(".article-cover-images img, .article-cover img");' +
@@ -1293,13 +1358,13 @@ async function uploadCoverForPlatform(page, key, cov, rule, onStep) {
       '}' +
       'trigger.click();' +
       'await new Promise(function(r){setTimeout(r,700);});' +
-      'var upTab=Array.from(document.querySelectorAll(".byte-tabs-header-title, [role=tab], .byte-modal span, .byte-modal div")).find(function(el){var s=(el.innerText||"").trim();var rc=el.getBoundingClientRect();return rc.width>0&&rc.height>0&&/^(上传图片|本地上传|上传本地图片)$/.test(s);});' +
+      'var upTab=Array.from(document.querySelectorAll(".byte-modal .byte-tabs-header-title, .pgc-dialog [role=tab], .upload-image-dialog [role=tab], .byte-modal span, .byte-modal div")).find(function(el){var s=(el.innerText||"").trim();var rc=el.getBoundingClientRect();return rc.width>0&&rc.height>0&&/^(上传图片|本地上传|上传本地图片)$/.test(s);});' +
       'if(upTab){upTab.click();await new Promise(function(r){setTimeout(r,450);});}' +
       'var hasFile=!!document.querySelector(".btn-upload-handle input[type=file], .upload-handler-drag input[type=file]");' +
       'return {ok:true,hasFile:hasFile};' +
       '})()', 10000).catch(function (e) { return { ok: false, reason: e.message }; });
     if (!prep || !prep.ok) return { ok: false, reason: (prep && prep.reason) || '未能打开头条封面弹窗' };
-    if (prep.autoFilled) return { ok: true, detail: '封面：今日头条已自动填充单图封面（可按需在页面替换）' };
+    if (prep.autoFilled) return {ok:false, reason:'头条已有默认封面，未确认选用指定图片，请手动核对'};
     let cf = null;
     for (let i = 0; i < 8; i++) {
       cf = await cdp.setFileInputFiles(page, ['.btn-upload-handle input[type="file"]', '.upload-handler-drag input[type="file"]', '.pgc-dialog input[type="file"][accept*="image"]'], [cov.filePath], { preferLast: true });
@@ -1307,7 +1372,6 @@ async function uploadCoverForPlatform(page, key, cov, rule, onStep) {
       await sleep(350);
     }
     if (!cf || !cf.ok) {
-      await cdp.evaluate(page, '(function(){var c=document.querySelector(".byte-modal-close-icon,[class*=modal] [class*=close]");if(c)c.click();})()', 3000).catch(function () {});
       return { ok: false, reason: '头条封面弹窗未找到上传控件' };
     }
     // 等待上传完成并自动点击弹窗「确定」按钮（必须先点击可见确定按钮，再确认弹窗关闭，防旧默认封面导致误早退）
@@ -1315,31 +1379,34 @@ async function uploadCoverForPlatform(page, key, cov, rule, onStep) {
     for (let step = 0; step < 22; step++) {
       await sleep(600);
       const st = await cdp.evaluate(page, '(function(didOk){' +
-        'var btns=Array.from(document.querySelectorAll(".confirm-btns button, .footer button.byte-btn-primary, .byte-modal button, .arco-modal button, [role=dialog] button, .pgc-dialog button, [class*=modal] button"));' +
+        'var btns=Array.from(document.querySelectorAll(".upload-image-dialog button, .pgc-dialog:has(input[type=file]) button, .byte-modal:has(.btn-upload-handle,.upload-handler-drag,[class*=crop]) button, .arco-modal:has([class*=crop]) button"));' +
         'var okBtn=btns.find(function(b){var t=(b.innerText||"").replace(/\\s+/g,"").trim();var r=b.getBoundingClientRect();return r.width>0&&r.height>0&&!b.disabled&&!/disabled/.test(b.className||"")&&/^(确定|确认|完成|使用)(\\(\\d+\\))?$/.test(t);});' +
-        'if(okBtn){okBtn.click();return {clicked:true,txt:(okBtn.innerText||"").trim()};}' +
+        'if(okBtn && !didOk){okBtn.click();return {clicked:true};}' +
         'var covImg=document.querySelector(".article-cover-images img, .article-cover img");' +
         'var modal=Array.from(document.querySelectorAll(".confirm-btns, .byte-modal-wrapper, .arco-modal-wrapper, .pgc-dialog, .upload-image-dialog")).find(function(m){var r=m.getBoundingClientRect();return r.width>80&&r.height>24;});' +
         'if(didOk && covImg && covImg.src && !modal) return {done:true};' +
         'return {waiting:true,hasImg:!!(covImg&&covImg.src),hasModal:!!modal};' +
         '})(' + JSON.stringify(clickedOk) + ')', 4000).catch(function () { return {}; });
       if (st && st.clicked) clickedOk = true;
-      if (st && st.done) return { ok: true, detail: '封面：已自动上传并确认（今日头条）' };
+      if (st && st.done) return confirmPreview(selector,baseline,'今日头条');
     }
-    return { ok: true, detail: clickedOk ? '封面：已上传并点击确认（今日头条）' : '封面：已上传到今日头条（请核对封面预览）' };
+    return {ok:false, reason:'尚未确认头条封面，请核对上传弹窗和预览'};
   }
 
   // 3) 百家号：滚到底部封面区 -> 若已有自动抓取的默认封面先删除或点「更换」-> 点「选择封面」-> 切「本地上传」-> 传图 -> 点「确定 (1)」
   if (key === 'baijiahao') {
+    const selector = '.form-item-cover img, .cheetah-form-item:has(.form-item-cover) [class*="-coverWrapper"] img';
+    const baseline = await readPreview(selector);
+    if (!baseline) return {ok:false, reason:'无法核对原封面，请在编辑页手动选择'};
     const prep = await cdp.evaluate(page, '(async function(){' +
       'window.scrollTo(0, document.body.scrollHeight);' +
       'await new Promise(function(r){setTimeout(r,300);});' +
-      'var oldCls=document.querySelector(".cheetah-modal-close");if(oldCls&&oldCls.getBoundingClientRect().width>0){oldCls.click();await new Promise(function(r){setTimeout(r,300);});}' +
-      'var radios=Array.from(document.querySelectorAll("label.cheetah-radio-wrapper"));' +
-      'var single=radios.find(function(el){return (el.innerText||"").trim()==="单图";});' +
+      'var section=document.querySelector(".form-item-cover");' +
+      'if(!section)return {ok:false,reason:"未找到百家号封面区"};' +
+      'var covRoot=section.closest(".cheetah-form-item")||section;' +
+      'var single=Array.from(covRoot.querySelectorAll("label.cheetah-radio-wrapper")).find(function(el){return (el.innerText||"").trim()==="单图";});' +
       'if(single && !/checked/.test(single.className)) single.click();' +
       'await new Promise(function(r){setTimeout(r,300);});' +
-      'var covRoot=(document.querySelector(".form-item-cover")&&document.querySelector(".form-item-cover").closest(".cheetah-form-item"))||document;' +
       // 若百家号已自动从正文抓取了默认封面，先点右上角删除叉号清除旧封面，露出干净的「选择封面」按钮
       'var rem=covRoot.querySelector("[class*=-removeIcon]");' +
       'if(rem && rem.getBoundingClientRect().width>0){rem.click();await new Promise(function(r){setTimeout(r,500);});}' +
@@ -1349,7 +1416,7 @@ async function uploadCoverForPlatform(page, key, cov, rule, onStep) {
       'target.scrollIntoView({block:"center"});' +
       'target.click();' +
       'await new Promise(function(r){setTimeout(r,900);});' +
-      'var loc=Array.from(document.querySelectorAll("div,span,li,a,button")).find(function(el){var t=(el.innerText||"").trim();var rc=el.getBoundingClientRect();return rc.width>0&&rc.height>0&&/^(本地上传|本地图片|上传图片|上传本地图片)$/.test(t);});' +
+      'var loc=Array.from(document.querySelectorAll(".cheetah-modal :is(div,span,li,a,button)")).find(function(el){var t=(el.innerText||"").trim();var rc=el.getBoundingClientRect();return rc.width>0&&rc.height>0&&/^(本地上传|本地图片|上传图片|上传本地图片)$/.test(t);});' +
       'if(loc){loc.click();await new Promise(function(r){setTimeout(r,600);});}' +
       'return {ok:true,loc:loc?(loc.innerText||"").trim():""};' +
       '})()', 14000).catch(function (e) { return { ok: false, reason: e.message }; });
@@ -1361,28 +1428,38 @@ async function uploadCoverForPlatform(page, key, cov, rule, onStep) {
       await sleep(350);
     }
     if (!cf || !cf.ok) {
-      await cdp.evaluate(page, '(function(){var c=document.querySelector(".cheetah-modal-close,.cheetah-modal [aria-label=Close]");if(c)c.click();})()', 3000).catch(function () {});
       return { ok: false, reason: '百家号封面弹窗未找到本地上传控件' };
     }
     let confirmed = false;
     for (let step = 0; step < 18; step++) {
       await sleep(600);
-      const st = await cdp.evaluate(page, '(function(){' +
+      const st = await cdp.evaluate(page, '(function(didOk){' +
         'var modal=Array.from(document.querySelectorAll(".cheetah-modal-content")).find(function(m){var r=m.getBoundingClientRect();return r.width>200&&r.height>150;});' +
-        'if(!modal) return {closed:true};' +
+        'if(!modal) return {closed:true};if(!modal.querySelector(".cheetah-upload,input[type=file],[class*=crop]"))return {waiting:true};' +
         'var btns=Array.from(modal.querySelectorAll("button"));' +
         'var okBtn=btns.find(function(b){var t=(b.innerText||"").replace(/\\s+/g,"").trim();var r=b.getBoundingClientRect();return r.width>0&&r.height>0&&!b.disabled&&!/disabled/.test(b.className)&&/^(确定|确认|完成|使用)(\\(\\d+\\))?$/.test(t);});' +
-        'if(okBtn){okBtn.click();return {clicked:true,txt:(okBtn.innerText||"").trim()};}' +
+        'if(okBtn && !didOk){okBtn.click();return {clicked:true};}' +
         'return {waiting:true};' +
-        '})()', 4000).catch(function () { return {}; });
+        '})(' + JSON.stringify(confirmed) + ')', 4000).catch(function () { return {}; });
       if (st && st.clicked) confirmed = true;
-      if (st && st.closed && confirmed) return { ok: true, detail: '封面：已自动上传并确认（百家号）' };
+      if (st && st.closed && confirmed) return confirmPreview(selector,baseline,'百家号');
     }
-    return { ok: true, detail: confirmed ? '封面：已上传并点击确认（百家号）' : '封面：已提交上传到百家号（请核对裁剪弹窗）' };
+    return {ok:false, reason:'尚未确认百家号封面，请核对裁剪弹窗和预览'};
   }
 
-  // 4) 微信公众号：防服务端 MD5 去重沉底（为每次推送的 JPG 封面注入合法 JPEG COM 注释保证唯一哈希稳居素材库首位）+ 按文件名精准锁定新封面 + 裁剪确认
+  // 4) 微信公众号：素材库排序会变化，选择和确认前都按本次上传的唯一文件名定位。
   if (key === 'wechat') {
+    function findWechatCover(items, fileName) {
+      const base = fileName.replace(/\.[^.]+$/, '');
+      const matches = items.filter(item => {
+        const label = item.querySelector('.weui-desktop-img-picker__img-title,[class*=img-title]');
+        const thumb = item.querySelector('.weui-desktop-img-picker__img-thumb');
+        if (!base || !label || !thumb?.style.backgroundImage.includes('url(')) return false;
+        const name = (label.getAttribute('title') || label.innerText || '').trim();
+        return name === fileName || name === base;
+      });
+      return matches.length === 1 ? matches[0] : null;
+    }
     let wxCovPath = cov.filePath;
     let wxTempPath = '';
     try {
@@ -1413,12 +1490,11 @@ async function uploadCoverForPlatform(page, key, cov, rule, onStep) {
 
     try {
       const wantCoverName = path.basename(wxCovPath);
-      const beforeCovBg = await cdp.evaluate(page, '(function(){var p=document.querySelector(".js_cover_preview_new");return (p&&p.style&&p.style.backgroundImage)||"";})()', 4000).catch(function () { return ''; });
+      const beforeCovBg = await cdp.evaluate(page, '(function(){var p=document.querySelector(".js_cover_preview_new");return (p&&p.style&&p.style.backgroundImage)||"";})()', 4000).catch(() => null);
+      if (beforeCovBg === null) return { ok:false, reason:'无法核对公众号原封面，请手动选择' };
       let uploadedNewOk = false;
-      let beforeThumbUrl = '';
       const openDlg = await cdp.evaluate(page, '(async function(){' +
-        'var oldClose=Array.from(document.querySelectorAll(".weui-desktop-dialog__close-btn")).find(function(x){return x.getBoundingClientRect().width>0;});' +
-        'if(oldClose){oldClose.click();await new Promise(function(r){setTimeout(r,300);});}' +
+        'if(Array.from(document.querySelectorAll(".weui-desktop-dialog")).some(d=>d.offsetWidth&&d.offsetHeight))return {ok:false};' +
         'var btn=Array.from(document.querySelectorAll("a.js_imagedialog")).find(function(x){return x.getBoundingClientRect().width>0;}) || document.querySelector("a.js_imagedialog");' +
         'if(!btn){' +
           'var area=document.querySelector(".select-cover__btn.js_cover_btn_area, .js_cover_btn_area, .js_cover_preview_new");' +
@@ -1428,22 +1504,15 @@ async function uploadCoverForPlatform(page, key, cov, rule, onStep) {
         '}' +
         'if(!btn)return {ok:false};' +
         'btn.click();' +
-        'var dlgFound=false, lastThumb="";' +
         'for(var k=0;k<18;k++){' +
           'await new Promise(function(r){setTimeout(r,300);});' +
           'var dlg=Array.from(document.querySelectorAll(".weui-desktop-dialog")).find(function(d){return d.getBoundingClientRect().width>200;});' +
-          'if(dlg&&dlg.querySelector("input[type=file]")){' +
-            'dlgFound=true;' +
-            'var th=dlg.querySelector(".weui-desktop-img-picker__item .weui-desktop-img-picker__img-thumb");' +
-            'lastThumb=(th&&th.style&&th.style.backgroundImage)||"";' +
-            'if(lastThumb.indexOf("url(")>=0) return {ok:true,thumb:lastThumb};' +
-          '}' +
+          'if(dlg&&dlg.querySelector("input[type=file]"))return {ok:true};' +
         '}' +
-        'return {ok:dlgFound,thumb:lastThumb};' +
+        'return {ok:false};' +
         '})()', 14000).catch(function () { return { ok: false }; });
 
       if (openDlg && openDlg.ok) {
-        beforeThumbUrl = openDlg.thumb || '';
         let cf = null;
         for (let i = 0; i < 6; i++) {
           cf = await cdp.setFileInputFiles(page, [
@@ -1458,24 +1527,13 @@ async function uploadCoverForPlatform(page, key, cov, rule, onStep) {
           let switchedRecent = false;
           for (let w = 0; w < 38; w++) {
             await sleep(700);
-            const chk = await cdp.evaluate(page, '(function(prevThumb, wantName, didSwitch, stepIdx){' +
+            const chk = await cdp.evaluate(page, '(function(findCover, wantName, didSwitch, stepIdx){' +
               'var dlg=Array.from(document.querySelectorAll(".weui-desktop-dialog")).find(function(d){return d.getBoundingClientRect().width>200;});' +
               'if(!dlg)return {noDlg:true};' +
               'var items=Array.from(dlg.querySelectorAll(".weui-desktop-img-picker__item"));' +
               'var uploading=items.some(function(it){return !!it.querySelector(".weui-desktop-upload__file_image-holder,[class*=uploading],[class*=loading]");});' +
               'if(uploading)return {uploading:true};' +
-              'var wantBase=wantName?wantName.replace(/\\.[^.]+$/,""):"";' +
-              'var matched=items.find(function(it){' +
-                'var nmEl=it.querySelector(".weui-desktop-img-picker__img-title,[class*=img-title]");' +
-                'var s=nmEl?(nmEl.innerText||"").trim():"";' +
-                'var th=it.querySelector(".weui-desktop-img-picker__img-thumb");' +
-                'var bg=(th&&th.style&&th.style.backgroundImage)||"";' +
-                'return wantBase && s.indexOf(wantBase)>=0 && bg.indexOf("url(")>=0;' +
-              '});' +
-              'if(matched) return {ready:true, matchedBy:"name"};' +
-              'var first=items[0];' +
-              'var fth=first&&first.querySelector(".weui-desktop-img-picker__img-thumb");' +
-              'var fbg=(fth&&fth.style&&fth.style.backgroundImage)||"";' +
+              'if(findCover(items,wantName))return {ready:true};' +
               'if(!didSwitch && stepIdx>=3){' +
                 // 微信在正文已传多图后，新上传的封面往往出现在「最近使用」首位而非「我的图片」首位，主动切到「最近使用」精准定位
                 'var rec=Array.from(dlg.querySelectorAll("a,li,div,span")).filter(function(x){' +
@@ -1485,9 +1543,8 @@ async function uploadCoverForPlatform(page, key, cov, rule, onStep) {
                 '}).pop();' +
                 'if(rec){rec.click();return {switched:true};}' +
               '}' +
-              'if(didSwitch && prevThumb && fbg.indexOf("url(")>=0 && fbg!==prevThumb && stepIdx>=6) return {ready:true, matchedBy:"recentFirst"};' +
               'return {waiting:true};' +
-              '})(' + JSON.stringify(beforeThumbUrl) + ',' + JSON.stringify(wantCoverName) + ',' + JSON.stringify(switchedRecent) + ',' + w + ')', 4000).catch(function () { return {}; });
+              '})(' + findWechatCover.toString() + ',' + JSON.stringify(wantCoverName) + ',' + JSON.stringify(switchedRecent) + ',' + w + ')', 4000).catch(function () { return {}; });
             if (chk && chk.switched) { switchedRecent = true; await sleep(700); continue; }
             if (chk && chk.ready) { uploadedNewOk = true; await sleep(350); break; }
             if (chk && chk.noDlg) break;
@@ -1495,7 +1552,7 @@ async function uploadCoverForPlatform(page, key, cov, rule, onStep) {
           if (uploadedNewOk) {
             let clickedNext = false, clickedConfirm = false;
             for (let step = 0; step < 26; step++) {
-              const act = await cdp.evaluate(page, '(function(alreadyNext, prevCovBg, wantName){' +
+              const act = await cdp.evaluate(page, '(function(alreadyNext, prevCovBg, wantName, findCover, confirmed){' +
                 'var prev=document.querySelector(".js_cover_preview_new");' +
                 'var curCovBg=(prev&&prev.style&&prev.style.backgroundImage)||"";' +
                 'var dlgs=Array.from(document.querySelectorAll(".weui-desktop-dialog")).filter(function(d){var r=d.getBoundingClientRect();return r.width>200&&r.height>150;});' +
@@ -1503,146 +1560,161 @@ async function uploadCoverForPlatform(page, key, cov, rule, onStep) {
                 'if(!dlg){' +
                 ' return {closed:true, covChanged:!!(curCovBg&&curCovBg!==prevCovBg), hasCov:curCovBg.indexOf("url(")>=0};' +
                 '}' +
+                'if(confirmed||dlgs.length!==1)return {waiting:true};' +
                 'var btns=Array.from(dlg.querySelectorAll("button, a.weui-desktop-btn")).filter(function(b){var r=b.getBoundingClientRect();return r.width>0&&r.height>0;});' +
                 'function isOk(b){return b&&!b.disabled&&!/disabled/.test(b.className||"");}' +
                 'if(!alreadyNext){' +
                 ' var nextB=btns.find(function(b){return /^下一步$/.test((b.innerText||"").replace(/\\s+/g,"").trim());});' +
                 ' var items=Array.from(dlg.querySelectorAll(".weui-desktop-img-picker__item"));' +
-                ' var wantBase=wantName?wantName.replace(/\\.[^.]+$/,""):"";' +
-                ' var target=items.find(function(x){var n=x.querySelector(".weui-desktop-img-picker__img-title,[class*=img-title]");var s=n?(n.innerText||"").trim():"";return wantBase&&s.indexOf(wantBase)>=0;}) || items[0];' +
-                ' if(target && !/selected/.test(target.className||"")){' +
+                ' var target=findCover(items,wantName);' +
+                ' if(!target)return {waiting:true};' +
+                ' if(!/selected/.test(target.className||"")){' +
                   // 先取消其他可能默认选中的旧项，再点击目标新封面项
                   'var otherSel=items.filter(function(x){return x!==target && /selected/.test(x.className||"");});' +
                   'otherSel.forEach(function(o){o.click();});' +
                   'target.click();return {selecting:true};' +
                 ' }' +
-                ' if(nextB && !isOk(nextB) && target){target.click();return {selecting:true};}' +
+                ' if(items.some(x=>x!==target&&/selected/.test(x.className||"")))return {waiting:true};' +
                 ' if(nextB && isOk(nextB)){nextB.click();return {clicked:"next"};}' +
+                ' return {waiting:true};' +
                 '}' +
                 'var okB=btns.find(function(b){return /^(确认|完成|确定)$/.test((b.innerText||"").replace(/\\s+/g,"").trim())&&isOk(b);});' +
                 'if(okB){okB.click();return {clicked:"confirm",txt:(okB.innerText||"").trim()};}' +
                 'return {waiting:true};' +
-                '})(' + JSON.stringify(clickedNext) + ',' + JSON.stringify(beforeCovBg) + ',' + JSON.stringify(wantCoverName) + ')', 4000).catch(function () { return {}; });
+                '})(' + JSON.stringify(clickedNext) + ',' + JSON.stringify(beforeCovBg) + ',' + JSON.stringify(wantCoverName) + ',' + findWechatCover.toString() + ',' + JSON.stringify(clickedConfirm) + ')', 4000).catch(function () { return {}; });
               if (act && act.clicked === 'next') { clickedNext = true; await sleep(900); continue; }
               if (act && act.clicked === 'confirm') { clickedConfirm = true; await sleep(900); continue; }
-              if (act && act.closed && (clickedConfirm || act.covChanged)) {
-                return { ok: true, detail: act.covChanged ? '封面：已自动上传新封面并裁剪确认（微信公众号）' : '封面：已上传并确认裁剪（微信公众号）' };
+              if (act && act.closed && clickedNext && act.covChanged && act.hasCov) {
+                return { ok:true, detail:'封面：公众号封面区已显示新图' };
               }
+              if (act && act.closed && !clickedConfirm) break;
               await sleep(550);
             }
-          } else {
-            await cdp.evaluate(page, '(function(){var c=Array.from(document.querySelectorAll(".weui-desktop-dialog__close-btn")).find(function(x){return x.getBoundingClientRect().width>0;});if(c)c.click();})()', 3000).catch(function () {});
           }
         }
       }
-      return { ok: false, reason: '公众号封面上传超时，请到页面封面区手动点击素材库第一张确认' };
+      return { ok:false, reason:'未确认公众号封面更新，请核对封面预览并按原图手动选择' };
     } finally {
       if (wxTempPath) { try { fs.unlinkSync(wxTempPath); } catch (e) {} }
     }
   }
 
-  // 5) 什么值得买：激活标签页 -> 点击 .my-cover .img-cover（「添加封面图」）唤出右侧上传抽屉 -> 注入兼容 JPG -> 点击叶子按钮「设为封面图」(.upload-cover) -> 等待裁剪弹窗 button.ok-btn 变为可用并点击确认 -> 核验预览生效
+  // 5) 什么值得买的普通上传抽屉与 AI 抽屉共存，裁剪弹窗在打开前也可能已挂载。
   if (key === 'smzdm') {
-    await cdp.activate(page.id).catch(function () {});
+    const selector = '.my-cover .image-url img';
+    const file = '.upload-container .btn-item input[type=file]';
+    const baseline = await readPreview(selector);
+    if (!baseline) return {ok:false, reason:'无法核对原封面，请在编辑页手动选择'};
+    await cdp.activate(page.id).catch(() => {});
     await sleep(180);
-    const beforeCov = await cdp.evaluate(page, '(function(){var im=document.querySelector(".my-cover .image-url img, .my-cover img[src]");return im?im.src:"";})()', 3000).catch(function () { return ''; });
-    const opened = await cdp.evaluate(page, '(async function(){' +
-      'var cov=document.querySelector(".my-cover");' +
-      'if(cov)cov.scrollIntoView({block:"center"});' +
-      'await new Promise(function(r){setTimeout(r,260);});' +
-      'var trig=document.querySelector(".my-cover .img-cover") || document.querySelector(".my-cover .img-upload-btn") || document.querySelector(".my-cover .thumb-cover");' +
-      'if(!trig){' +
-        'trig=Array.from(document.querySelectorAll("button,div,span,a")).find(function(x){var t=(x.innerText||"").replace(/\\s+/g,"").trim();var r=x.getBoundingClientRect();return r.width>10&&r.height>10&&t.length<=16&&/^(添加封面图|添加封面|上传封面|选择封面|更换封面|编辑封面)$/.test(t);});' +
-      '}' +
-      'if(!trig) return false;' +
-      'trig.click();' +
-      'await new Promise(function(r){setTimeout(r,850);});' +
-      'return true;' +
-      '})()', 8000).catch(function () { return false; });
 
-    let cf = null;
-    for (let i = 0; i < 8; i++) {
-      cf = await cdp.setFileInputFiles(page, ['input[type="file"][accept*="image"]'], [cov.filePath], { preferLast: true });
-      if (cf && cf.ok) break;
-      await sleep(350);
-    }
-    if (cf && cf.ok) {
-      let clickedSetCover = false, clickedOk = false;
-      for (let step = 0; step < 30; step++) {
-        await sleep(600);
-        const st = await cdp.evaluate(page, '(function(prevSrc, didSet){' +
-          'var im=document.querySelector(".my-cover .image-url img, .my-cover img[src]");' +
-          'var curSrc=(im&&im.src)||"";' +
-          'var okBtn=document.querySelector("button.ok-btn");' +
-          'if(okBtn){' +
-          ' var r0=okBtn.getBoundingClientRect();' +
-          ' if(r0.width>20&&r0.height>16&&!okBtn.disabled&&!/is-disabled|disabled/.test(okBtn.className||"")){' +
-          '  okBtn.click();return {clicked:"ok"};' +
-          ' }' +
-          ' return {waitingCrop:true};' +
-          '}' +
-          'if(!didSet){' +
-          ' var setEl=document.querySelector(".upload-cover");' +
-          ' if(!setEl){' +
-          '  var list=Array.from(document.querySelectorAll("div,span,button,a,p")).filter(function(x){var t=(x.innerText||"").replace(/\\s+/g,"").trim();var r=x.getBoundingClientRect();return r.width>30&&r.height>15&&t==="设为封面图";});' +
-          '  setEl=list[list.length-1]||null;' +
-          ' }' +
-          ' if(setEl&&setEl.getBoundingClientRect().width>20){setEl.click();return {clicked:"set"};}' +
-          '}' +
-          'var anyOk=Array.from(document.querySelectorAll(".el-dialog button, [class*=cropper] button, [class*=dialog] button")).find(function(b){var t=(b.innerText||"").replace(/\\s+/g,"").trim();var r=b.getBoundingClientRect();return r.width>20&&r.height>16&&!b.disabled&&!/is-disabled|disabled/.test(b.className||"")&&/^(确定|确认|完成|保存|应用|确认裁剪)$/.test(t);});' +
-          'if(anyOk){anyOk.click();return {clicked:"ok"};}' +
-          'if(curSrc && curSrc!==prevSrc) return {done:true,src:curSrc.slice(0,80)};' +
-          'return {waiting:true,hasSrc:!!curSrc};' +
-          '})(' + JSON.stringify(beforeCov) + ',' + JSON.stringify(clickedSetCover) + ')', 4000).catch(function () { return {}; });
-        if (st && st.clicked === 'set') { clickedSetCover = true; await sleep(800); continue; }
-        if (st && st.clicked === 'ok') { clickedOk = true; await sleep(900); continue; }
-        if (st && st.done) return { ok: true, detail: '封面：已自动上传并确认裁剪（什么值得买）' };
+    function coverStep(stage, before, fileSelector) {
+      if (performance.timeOrigin !== before.doc ||
+          location.origin + location.pathname + location.hash !== before.path) return 'stop';
+      const visible = el => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && !el.closest('[hidden],[inert],[aria-hidden=true]') &&
+          el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});
+      };
+      const shown = (root, sel) => [...root.querySelectorAll(sel)].filter(visible);
+      const text = el => (el.innerText || '').replace(/\s+/g, '');
+      const dialogs = shown(document,'.el-dialog.cover-crop-dialog');
+      if (stage === 'preview') return dialogs.length ? 'wait' : 'done';
+      if (stage === 'crop') {
+        if (!dialogs.length) return 'wait';
+        if (dialogs.length !== 1 || !text(dialogs[0]).includes('编辑封面图')) return 'stop';
+        const buttons = shown(dialogs[0],'button.ok-btn').filter(b => text(b) === '确认');
+        if (buttons.length !== 1) return buttons.length ? 'stop' : 'wait';
+        const ok = buttons[0];
+        if (ok.disabled || ok.matches(':disabled,[aria-disabled=true],.is-disabled,.disabled')) return 'wait';
+        ok.click();
+        return 'preview';
       }
-      const fin = await cdp.evaluate(page, '(function(){var im=document.querySelector(".my-cover .image-url img, .my-cover img[src]");return !!(im&&im.src);})()', 3000).catch(function () { return false; });
-      if (fin) return { ok: true, detail: clickedOk ? '封面：已自动上传并确认裁剪（什么值得买）' : '封面：已自动上传到什么值得买' };
-      return { ok: true, detail: '封面：已提交上传到什么值得买（请核对裁剪弹窗）' };
+      if (dialogs.length) return 'stop';
+      if (stage === 'open') {
+        const triggers = shown(document,'.my-cover .img-cover, .my-cover .img-upload-btn, .my-cover .thumb-cover')
+          .filter((el,_,all)=>!all.some(parent=>parent!==el&&parent.contains(el)));
+        if (triggers.length !== 1) return 'stop';
+        triggers[0].scrollIntoView({block:'center'});
+        triggers[0].click();
+        return 'file';
+      }
+      const items = shown(document,'.upload-container .pics .pic-item');
+      if (stage === 'file') {
+        const inputs = document.querySelectorAll(fileSelector);
+        if (inputs.length > 1 || items.length) return 'stop';
+        if (!inputs.length || inputs[0].disabled || !visible(inputs[0].closest('.upload-container'))) return 'wait';
+        return 'select';
+      }
+      if (!items.length) return 'wait';
+      if (items.length !== 1) return 'stop';
+      const actions = shown(items[0],'.upload-cover').filter(b => text(b) === '设为封面图');
+      if (actions.length !== 1) return actions.length ? 'stop' : 'wait';
+      actions[0].click();
+      return 'crop';
     }
-    return { ok: false, reason: opened ? '什么值得买封面弹窗未出现文件上传控件' : '未找到什么值得买「添加封面图」按钮' };
+
+    let stage = 'open';
+    for (let i = 0; i < 36; i++) {
+      const args = JSON.stringify([stage, {doc:baseline.doc,path:baseline.path}, file]);
+      const next = await cdp.evaluate(page, '(' + coverStep.toString() + ')(...' + args + ')', 4000).catch(() => null);
+      // 点击后若通讯中断，不能确定点击是否已发生，停止而不重复。
+      if (!next || next === 'stop') break;
+      if (next === 'done') return confirmPreview(selector,baseline,'什么值得买');
+      if (next === 'select') {
+        const result = await cdp.setFileInputFiles(page, [file], [cov.filePath]).catch(() => null);
+        if (!result?.ok || result.matched !== 1) break;
+        stage = 'set';
+      } else if (next !== 'wait') {
+        stage = next;
+      }
+      await sleep(600);
+    }
+    return {ok:false, reason:'尚未确认什么值得买封面，请核对上传抽屉、裁剪弹窗和预览'};
   }
 
   // 6) 一点号：切到「单图」-> 往 .upload-img-container input[type="file"] 注入兼容 JPG -> 等新项追加到 .pre-img-item 末尾 -> 点击设为封面图并确认裁剪
   if (key === 'yidian') {
+    const selector = '.cover-setter .cover-item img';
+    const baseline = await readPreview(selector);
+    if (!baseline) return {ok:false, reason:'无法核对原封面，请在编辑页手动选择'};
     const beforeCnt = await cdp.evaluate(page, '(async function(){' +
       'var single=Array.from(document.querySelectorAll(".cover-type span, .radio-container span, .radio-container label")).find(function(e){return (e.innerText||"").trim()==="单图";});' +
       'if(single){single.scrollIntoView({block:"center"});single.click();await new Promise(function(r){setTimeout(r,350);});}' +
       'return document.querySelectorAll(".cover-selector .pre-img-item").length;' +
-      '})()', 6000).catch(function () { return 0; });
+      '})()', 6000).catch(function () { return null; });
+    if (!Number.isInteger(beforeCnt)) return {ok:false,reason:'无法核对一点号候选封面'};
     const cf = await cdp.setFileInputFiles(page, ['.upload-img-container input[type="file"]'], [cov.filePath]);
     if (cf && cf.ok) {
-      let clickedSet = false;
+      let clickedSet = false, clickedCrop = false;
       for (let step = 0; step < 22; step++) {
         await sleep(550);
-        const st = await cdp.evaluate(page, '(function(prevN, didSet){' +
+        const st = await cdp.evaluate(page, '(function(prevN, didSet, didCrop){' +
           'var covItem=document.querySelector(".cover-setter .cover-item");' +
           'var hasCov=!!(covItem && ((covItem.style&&covItem.style.backgroundImage&&covItem.style.backgroundImage.indexOf("url(")>=0) || covItem.querySelector("img[src]")));' +
+          'var okBtn=Array.from(document.querySelectorAll("[class*=crop] button, [class*=crop] .btn, [role=dialog]:has([class*=crop]) button")).find(function(b){var t=(b.innerText||"").replace(/\\s+/g,"").trim();var r=b.getBoundingClientRect();return r.width>24&&r.height>16&&!b.disabled&&/^(确定|确认|完成|保存|裁剪完成)$/.test(t);});' +
+          'if(didSet && okBtn){if(didCrop)return {waiting:true};okBtn.click();return {clicked:"ok"};}' +
           'if(hasCov && didSet) return {done:true};' +
-          'var okBtn=Array.from(document.querySelectorAll("button, .btn, [class*=dialog] span, [class*=crop] button")).find(function(b){var t=(b.innerText||"").replace(/\\s+/g,"").trim();var r=b.getBoundingClientRect();return r.width>24&&r.height>16&&!b.disabled&&/^(确定|确认|完成|保存|裁剪完成)$/.test(t);});' +
-          'if(okBtn){okBtn.click();return {clicked:"ok"};}' +
           'var items=Array.from(document.querySelectorAll(".cover-selector .pre-img-item"));' +
-          'if(!didSet && items.length > prevN){' +
+          'if(!didSet && items.length === prevN+1){' +
           ' var last=items[items.length-1];' +
-          ' var setB=Array.from(last.querySelectorAll("*")).find(function(x){return (x.innerText||"").replace(/\\s+/g,"").trim()==="设为封面图";}) || last;' +
-          ' setB.click();return {clicked:"set"};' +
+          ' var setB=Array.from(last.querySelectorAll("*")).find(function(x){return (x.innerText||"").replace(/\\s+/g,"").trim()==="设为封面图";});' +
+          ' if(!setB)return {waiting:true};setB.click();return {clicked:"set"};' +
           '}' +
           'return {waiting:true,n:items.length};' +
-          '})(' + Number(beforeCnt || 0) + ',' + JSON.stringify(clickedSet) + ')', 4000).catch(function () { return {}; });
+          '})(' + Number(beforeCnt || 0) + ',' + JSON.stringify(clickedSet) + ',' + JSON.stringify(clickedCrop) + ')', 4000).catch(function () { return {}; });
         if (st && st.clicked === 'set') { clickedSet = true; await sleep(500); continue; }
-        if (st && st.clicked === 'ok') { await sleep(600); continue; }
-        if (st && st.done) return { ok: true, detail: '封面：已自动上传并设为单图封面（一点号）' };
+        if (st && st.clicked === 'ok') { clickedCrop = true; await sleep(600); continue; }
+        if (st && st.done) return confirmPreview(selector,baseline,'一点号');
       }
-      if (clickedSet) return { ok: true, detail: '封面：已自动上传并点击设为封面（一点号）' };
+      return {ok:false, reason:'尚未确认一点号封面，请核对裁剪弹窗和预览'};
     }
     return { ok: false, reason: '一点号封面已支持在底部封面区点击选择（当前未自动确认）' };
   }
 
   if (rule.coverInput && rule.coverInput.length) {
     const cf = await cdp.setFileInputFiles(page, rule.coverInput, [cov.filePath], { preferLast: true });
-    if (cf && cf.ok) return { ok: true, detail: '封面：已自动填入' };
+    if (cf && cf.ok) return { ok:false, reason:'已选择文件，请核对封面预览' };
   }
   return { ok: false, reason: '该平台未暴露直接上传控件（请在页面中点击选择封面）' };
 }
@@ -1661,6 +1733,61 @@ async function findDraftTab(task) {
 function configuredDraft(key) { return store.settings.deliveryModes?.[key] === 'draft'; }
 function manualOnly(t) { return t.delivery === 'draft' || configuredDraft(t.platform); }
 
+// 什么值得买的新版投稿首页由站点创建草稿并打开新标签。只允许在这个首页
+// 调用一次新建入口，不在编辑页查找“发布”文案，也不复用已有的草稿标签。
+async function openSmzdmDraft() {
+  const homeUrl = 'https://post.smzdm.com/tougao/';
+  const before = await cdp.pages();
+  const homes = before.filter(p => p.url === homeUrl);
+  if (homes.length !== 1) throw new Error('请保留一个什么值得买投稿首页，未新建稿件');
+  const home = homes[0];
+  const previous = new Set(before.map(p => p.id));
+  const route = url => (url || '').split(/[?#]/)[0].replace(/\/$/, '');
+  const oldRoutes = new Set(before.map(p => route(p.url)));
+  function create(homeUrl) {
+    if (location.href !== homeUrl || document.readyState !== 'complete') return null;
+    const visible = el => {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && !el.closest('[hidden],[aria-hidden=true],[inert]') &&
+        el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});
+    };
+    const entries = document.querySelectorAll('a.release-new');
+    const entry = entries[0];
+    if (entries.length !== 1 || !visible(entry) || entry.closest('form,[aria-disabled=true],[disabled],[onclick]') ||
+        entry.parentElement?.closest('button,a,[role=button]') || entry.querySelector('button,a,[role=button],input,[onclick]') ||
+        getComputedStyle(entry).pointerEvents === 'none') return null;
+    const blockers = 'dialog[open],[role=dialog],[role=alertdialog],[aria-modal=true],.el-dialog,.el-drawer,.ant-modal,' +
+      'textarea,[contenteditable=true],input[placeholder*="标题"],#title,.ProseMirror,.ql-editor,#ueditor_0';
+    if (Array.from(document.querySelectorAll(blockers)).some(visible)) return null;
+    // 旧版提供普通编辑链接，只读取地址。
+    if (/^https:\/\/post\.smzdm\.com\/edit\/(?:[\w-]+\/?)?(?:\?[^#]*)?$/.test(entry.href)) return {link:entry.href};
+    if (!entry.matches('a.release-new.J_create_draft[data-editor-switch]') ||
+        entry.getAttribute('href') !== 'javascript:;' || entry.innerText.trim() !== '发布新文章' ||
+        entry.textContent.trim() !== '发布新文章') return null;
+    entry.click();
+    return {clicked:true};
+  }
+  const action = await cdp.evaluate(home, '(' + create.toString() + ')(' + JSON.stringify(homeUrl) + ')', 5000);
+  if (!action?.clicked && !action?.link) throw new Error('未确认什么值得买投稿首页的新建入口，未写入');
+  if (action.link && oldRoutes.has(route(action.link))) throw new Error('什么值得买入口指向已有稿件，未打开');
+  const opened = action.link ? await cdp.openTab(action.link) : null;
+  if (action.link && !opened) throw new Error('无法打开什么值得买空白编辑页');
+  let target;
+  return async () => {
+    const pages = await cdp.pages();
+    const fresh = pages.filter(p => !previous.has(p.id) && /^https:\/\/post\.smzdm\.com\/edit\//.test(p.url));
+    const tab = fresh[0];
+    if (!pages.some(p => p.id === home.id && p.url === homeUrl) || fresh.length > 1 ||
+        (target && (tab?.id !== target.id || tab.url !== target.url)) ||
+        (tab && (opened ? tab.id !== opened : tab.openerId && tab.openerId !== home.id)))
+      throw new Error('什么值得买新建页不唯一或已切换，请核对平台草稿箱');
+    if (!tab || (tab.url !== action.link && !/^https:\/\/post\.smzdm\.com\/edit\/[a-zA-Z0-9]+\/?$/.test(tab.url))) return null;
+    if (oldRoutes.has(route(tab.url))) throw new Error('什么值得买新建页指向已有稿件，已停止写入');
+    target = {id:tab.id,url:tab.url};
+    return tab;
+  };
+}
+
 async function selectDraftEditor(task, page, rule, allowOpen, onStep) {
   const key = task.platform;
   const guard = p => cdp.evaluate(p, require('./draft_guard').guardExpr(task,rule), 5000).catch(() => null);
@@ -1668,7 +1795,9 @@ async function selectDraftEditor(task, page, rule, allowOpen, onStep) {
   const wx = key === 'wechat' ? wechatTabContext(page) : null;
   if (key === 'wechat' && !wx?.demo && !wx?.token)
     throw new Error('当前公众号页面没有后台登录会话，请在稿流远程浏览器确认已进入公众号后台首页。未写入稿件');
-  const ready = !wx || wx.demo || (wx.editor && (await inspectWechatEditor(page,rule))?.ready);
+  const old = new URL(page.url);
+  const newSmzdm = key === 'smzdm' && old.hostname !== '127.0.0.1';
+  const ready = !newSmzdm && (!wx || wx.demo || (wx.editor && (await inspectWechatEditor(page,rule))?.ready));
   let state = ready ? await guard(page) : null;
   if (state?.empty) {
     // 已有标签也可能刚刚载入。先等自动恢复，再准备配图，实际写入前仍会复查。
@@ -1676,31 +1805,25 @@ async function selectDraftEditor(task, page, rule, allowOpen, onStep) {
     state = await guard(page);
     if (state?.empty) return page;
   }
-  const old = new URL(page.url);
   if (allowOpen && old.protocol === 'https:') {
     // 仅允许进入新建页。绝不清空已有的编辑区、恢复上一稿或借用发布按钮。
     let url;
     if (key === 'wechat') {
       const ctx = wechatTabContext(page);
       if (ctx?.token) url = 'https://mp.weixin.qq.com/cgi-bin/appmsg?t=media/appmsg_edit_v2&action=edit&isNew=1&type=77&createType=0&token=' + ctx.token + '&lang=zh_CN';
-    } else if (key === 'smzdm') {
-      const home = await cdp.findPage(p => sameDraftPlatform(p,key) && p.url.startsWith('https://post.smzdm.com/tougao/'));
-      if (home) {
-        const link = await cdp.evaluate(home, 'document.querySelector("a.release-new")?.href || ""', 4000);
-        if (typeof link === 'string' && link.startsWith('https://post.smzdm.com/edit/')) url = link;
-      }
     } else if (key === 'yidian') url = 'https://mp.yidianzixun.com/?r=' + Date.now() + '#/Writing/articleEditor';
     else if (key === 'xiaoheihe') url = 'https://creator.xiaoheihe.cn/creator/editor/draft/article';
     else if (['zhihu','toutiao','baijiahao','juejin','bilibili','csdn','sspai','sohu','cto51','qie'].includes(key)) url = PF.pBy(key).url;
-    if (url && PF.matchPlatform(url)?.key === key) {
+    if (newSmzdm || (url && PF.matchPlatform(url)?.key === key)) {
       onStep('保留原页面，正在打开新的空白编辑页…');
-      const id = await cdp.openTab(url);
+      const newEditor = newSmzdm ? await openSmzdmDraft() : null;
+      const id = newEditor ? null : await cdp.openTab(url);
       state = null;
       let redirected = false, browserSlow = false;
       const deadline = Date.now() + 30000;
-      for (let n = 0; id && n < (wx ? 50 : 25) && Date.now() < deadline; n++) {
+      for (let n = 0; (id || newEditor) && n < (wx ? 50 : 25) && Date.now() < deadline; n++) {
         await sleep(500);
-        const candidate = (await cdp.pages()).find(p => p.id === id);
+        const candidate = newEditor ? await newEditor() : (await cdp.pages()).find(p => p.id === id);
         if (!sameDraftPlatform(candidate,key)) continue;
         if (wx) {
           const current = wechatTabContext(candidate);
@@ -1716,6 +1839,7 @@ async function selectDraftEditor(task, page, rule, allowOpen, onStep) {
         if (state?.empty) {
           // 等候应用恢复自动保存的旧稿，写入前还有第二次检查。
           await sleep(750);
+          if (newEditor && !await newEditor()) break;
           state = await guard(candidate);
           if (state?.empty) return candidate;
           break;
@@ -1727,7 +1851,7 @@ async function selectDraftEditor(task, page, rule, allowOpen, onStep) {
         if (browserSlow) throw new Error('远程浏览器未及时响应，无法核对公众号编辑器。未写入稿件，稍后单独重试');
         throw new Error('公众号后台未出现可用的图文标题和正文框，请查看远程浏览器是否有弹窗或加载异常。未写入稿件');
       }
-      if (id && state?.reason?.includes('已有内容')) {
+      if ((id || newEditor) && state?.reason?.includes('已有内容')) {
         throw new Error(PF.pBy(key).name + '新建页可能恢复了旧稿，或编辑器尚不可写。已保留原稿。请先在平台确认旧稿已保存，再打开空白编辑页，单独重试该站');
       }
     }
@@ -1779,6 +1903,146 @@ async function confirmWechatDraft(task, editor) {
   return false;
 }
 
+// 知乎的时间和值得买的自动保存提示只能用于开始核对。必须在新标签里独立加载同一编号的稿件，
+// 再次核对原页，才能替代缺失的保存回执。新标签只滚动和读取，不触发输入或保存。
+async function confirmEditorDraft(task, page, rule, baseline, onStep) {
+  if (task.delivery !== 'draft' || !task.title?.trim()) return null;
+  const sm = task.platform === 'smzdm';
+  const name = sm ? '什么值得买' : '知乎';
+  if (sm ? !/^https:\/\/post\.smzdm\.com\/edit\/[a-zA-Z0-9]+\/?$/.test(page.url)
+         : task.platform !== 'zhihu' || page.url !== 'https://zhuanlan.zhihu.com/write') return null;
+  const editor = await findDraftTab(task);
+  const href = editor?.url;
+  if (editor?.id !== page.id || (sm ? page.url !== href : !/^https:\/\/zhuanlan\.zhihu\.com\/p\/\d+\/edit\/?$/.test(href))) return null;
+  const failed = {ok:false,reason:'未能独立核对'+name+'草稿，请在草稿箱的「文章」列表检查标题、正文和配图，请勿重复推送'};
+  const expected = (task.bodyHtml?.match(/<img\b/gi) || []).length;
+  function inspect(href, expected, scroll, sm) {
+    if (location.href !== href || navigator.onLine === false) return 'blocked';
+    const shown = sel => [...document.querySelectorAll(sel)].filter(el =>
+      !el.closest('[contenteditable=true],[hidden],[inert],[aria-hidden=true]') &&
+      el.offsetWidth && el.offsetHeight && el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}));
+    if (shown('[role=dialog],[role=alertdialog],[aria-modal=true],dialog[open],.Modal,.Captcha').length ||
+        shown('[role=alert],.Notification,.Toast,.DraftStatusTip').some(el =>
+          /失败|错误|异常|超时|离线|无法|重新登录|验证码|验证身份|安全验证|扫码|风险|本地/.test(el.innerText))) return 'blocked';
+    const tips = shown(sm ? '.foot-main .status' : '.DraftStatusTip');
+    const current = sm ? /^(?:草稿将自动保存|草稿已保存(?:\d{1,2}:\d{2})?)$/ : /^(?:刚刚|\d+分钟前)·草稿$/;
+    if (tips.length !== 1 || !current.test(tips[0].innerText.replace(/\s/g,''))) return 'waiting';
+    if (!scroll) return 'ready';
+    const body = document.querySelector(sm ? '.ProseMirror' : '.public-DraftEditor-content');
+    if (!body || !body.innerText.trim() || document.readyState === 'loading') return 'waiting';
+    const images = [...body.querySelectorAll(sm ? '.image-view__body img' : 'img.Image')];
+    if (images.length !== expected) return 'waiting';
+    const cdn = sm ? /^https:\/\/(?:[\w-]+\.)*zdmimg\.com\//i :
+      /^https:\/\/(?:(?:[\w-]+\.)*zhimg\.com|pic-private\.zhihu\.com)\//i;
+    const pending = images.find(im => !im.complete || !im.naturalWidth ||
+      !cdn.test(im.currentSrc || im.src));
+    if (!pending) return 'ready';
+    pending.scrollIntoView({block:'center',behavior:'instant'});
+    return 'waiting';
+  }
+  const status = (pg,scroll) => cdp.evaluate(pg,
+    '(' + inspect.toString() + ')(...' + JSON.stringify([href,expected,scroll,sm]) + ')', 3500);
+  const source = await status(editor,false);
+  if (source !== 'ready') return source === 'waiting' ? null : failed;
+  const read = PF.readbackExpr(task,rule);
+  if (!(await cdp.evaluate(editor,read,6500))?.verified) return failed;
+  onStep('正在独立打开'+name+'草稿，核对标题、正文和配图…');
+  const existing = new Set((await cdp.pages()).map(p => p.id));
+  let targetId, proof;
+  try {
+    const id = await cdp.openTab(href);
+    if (!id || id === page.id || existing.has(id)) return failed;
+    targetId = id;
+    const deadline = Date.now() + 30000;
+    for (let n=0; n<100 && Date.now()<deadline; n++) {
+      await sleep(300);
+      const pages = await cdp.pages();
+      if (!pages.some(p => p.id === editor.id && p.url === href)) return failed;
+      const pg = pages.find(p => p.id === id);
+      if (!pg || pg.url === 'about:blank') continue;
+      if (pg.url !== href) return failed;
+      const state = await status(pg,true);
+      if (state === 'blocked') return failed;
+      if (state !== 'ready') continue;
+      proof = await cdp.evaluate(pg,read,6500);
+      if (proof?.verified !== true || await status(pg,true) !== 'ready') return failed;
+      break;
+    }
+  } catch (_) { return failed; }
+  finally {
+    if (targetId) {
+      try {
+        const pages = await cdp.pages();
+        if (pages.some(p => p.id === targetId && p.url === href)) await cdp.closeTab(targetId);
+        if (pages.some(p => p.id === page.id && p.url === href)) await cdp.activate(page.id);
+      } catch (_) {}
+    }
+  }
+  if (!proof?.verified) return failed;
+  const original = await findDraftTab(task);
+  if (original?.id !== page.id || original.url !== href) return failed;
+  const last = await cdp.evaluate(original,require('./drafts').draftExpr(task.platform,'check',baseline),4000);
+  if (!['waiting','saved'].includes(last?.state) || await status(original,false) !== 'ready') return failed;
+  const final = await cdp.evaluate(original,read,6500);
+  if (final?.verified !== true) return failed;
+  const layoutWarning = [...new Set([proof.layoutWarning,final.layoutWarning].filter(Boolean))].join('，');
+  return {ok:true,layoutWarning,detail:'已独立回读'+name+'草稿并核对标题、正文和配图，请手动发布'};
+}
+
+// 小黑盒保存成功会直接跳到草稿箱，原编辑器被销毁。只能在确认本次点击后，
+// 核对原标签和独立加载的列表。此路径不能证明网页编辑器能正常重新载入。
+async function confirmHeyboxList(task, page, listing, check, onStep) {
+  const url = 'https://creator.xiaoheihe.cn/creator/drafts';
+  if (task.platform !== 'xiaoheihe' || task.delivery !== 'draft' || !task.title?.trim() ||
+      listing.id !== page.id || listing.url !== url || !check?.verified ||
+      !/^https:\/\/creator\.xiaoheihe\.cn\/creator\/editor\/draft\/article\/[\w-]+\/?(?:\?[^#]*)?$/.test(page.url)) return null;
+  const pending = {ok:false,reason:'已回到小黑盒草稿箱，未能唯一核对本次文章，请按标题检查，勿重复推送'};
+  function inspect(url,title) {
+    if (location.href !== url || navigator.onLine === false || document.readyState === 'loading') return false;
+    const shown = el => el && el.offsetWidth && el.offsetHeight &&
+      el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});
+    if ([...document.querySelectorAll('[role=alert],[role=dialog],[aria-modal=true],.el-message,.el-dialog,[contenteditable=true]')].some(shown)) return false;
+    const rows = [...document.querySelectorAll('.creator-drafts__list article.creator-drafts__item .creator-drafts__item-main')];
+    const value = (row,part) => {
+      const el = row.querySelector('.creator-drafts__'+part);
+      return shown(el) ? el.innerText.trim() : '';
+    };
+    const matches = rows.filter(r => shown(r) && value(r,'type')==='文章' && value(r,'content')===title);
+    return matches.length === 1 && matches[0] === rows[0] && /^上次编辑\s*刚刚$/.test(value(matches[0],'meta'));
+  }
+  const expr = '('+inspect.toString()+')(...'+JSON.stringify([url,task.title.trim()])+')';
+  const read = async pg => pg?.url === url && await cdp.evaluate(pg,expr,3000) === true;
+  let id;
+  try {
+    onStep('已返回小黑盒草稿箱，正在核对新存入的文章标题…');
+    const existing = new Set((await cdp.pages()).map(p=>p.id));
+    const opened = await cdp.openTab(url);
+    if (!opened || existing.has(opened) || opened === listing.id) return pending;
+    id = opened;
+    for (let i=0;i<18;i++) {
+      await sleep(500);
+      const original = await findDraftTab(task);
+      if (original?.id !== listing.id || original.url !== url) break;
+      const copy = (await cdp.pages()).find(p=>p.id === id);
+      if (!copy || copy.url === 'about:blank') continue;
+      if (copy.url !== url) break;
+      if (await read(copy) && await read(original)) {
+        return {ok:true,layoutWarning:check.layoutWarning,detail:'已在小黑盒草稿箱核对刚存入的文章标题。若重新打开显示空白，请勿保存或重推，先在客户端核对图文'};
+      }
+    }
+  } catch (_) { return pending; }
+  finally {
+    if (id) {
+      try {
+        const pages = await cdp.pages();
+        if (pages.some(p=>p.id===id && p.url===url)) await cdp.closeTab(id);
+        if (pages.some(p=>p.id===listing.id && p.url===url)) await cdp.activate(listing.id);
+      } catch (_) {}
+    }
+  }
+  return pending;
+}
+
 async function savePlatformDraft(task, page, rule, baseline, onStep) {
   const { draftExpr } = require('./drafts');
   const current = async () => {
@@ -1796,7 +2060,16 @@ async function savePlatformDraft(task, page, rule, baseline, onStep) {
   const zhihu = task.platform === 'zhihu';
   for (let n=0; n<(zhihu ? 32 : 20) && result?.state==='waiting'; n++) {
     await sleep(zhihu && n >= 10 ? 1100 : 550);
-    result = await cdp.evaluate(await current(),draftExpr(task.platform,'check',baseline),4000);
+    const target = await current();
+    if (task.platform === 'xiaoheihe' && result.clicked && target.url !== page.url) {
+      const listed = await confirmHeyboxList(task,page,target,check,onStep);
+      if (listed) return listed;
+    }
+    result = await cdp.evaluate(target,draftExpr(task.platform,'check',baseline),4000);
+    if (result?.state === 'waiting' && ((zhihu && n % 4 === 3) || (task.platform==='smzdm' && n===15))) {
+      const cloud = await confirmEditorDraft(task,page,rule,baseline,onStep);
+      if (cloud) return cloud;
+    }
   }
   if (task.platform === 'wechat' && result?.state === 'waiting' && result.clicked && result.wechatCreated) {
     onStep('正在微信草稿箱核对本次草稿编号和标题…');
@@ -1847,6 +2120,9 @@ async function fillOne(task, opts) {
   if (drafting) {
     onStep('检查空白编辑页，保护已有稿件…');
     page = await selectDraftEditor(task,page,rule,allowAutoOpen,onStep);
+    // 后台标签的编辑器和图片可能不渲染，平台也可能只保存标题。
+    if (page.url.startsWith('https:') && await cdp.activate(page.id) === false)
+      return {ok:false,reason:'无法激活本次草稿页，未写入'};
   } else if (task.platform === 'wechat') {
     onStep('正在进入微信公众号图文编辑页…');
     try { page = await ensureWechatEditorPage(page, rule); }
@@ -1871,7 +2147,10 @@ async function fillOne(task, opts) {
   let fillTask = task;
   if (task.rich && task.bodyHtml) {
     // 用户粘贴的 HTML 也可能带单引号和空格，统一成后续配图处理使用的 src="…"。
-    const normalized = task.bodyHtml.replace(/<img\b[^>]*>/gi, tag =>
+    // 旧版页面和历史任务可能仍带有微信会拦截的渐变高亮。只改本次送入编辑器的副本。
+    const html = task.platform === 'wechat' ? FMT.wechatSafeHtml(task.bodyHtml) : task.bodyHtml;
+    if (html !== task.bodyHtml) extraDetail.push('公众号文字渐变已调整为纯色背景');
+    const normalized = html.replace(/<img\b[^>]*>/gi, tag =>
       tag.replace(/\ssrc\s*=\s*(["'])(.*?)\1/i, (_, q, value) => ' src="' + value.replace(/"/g, '&quot;') + '"'));
     if (normalized !== task.bodyHtml) fillTask = { ...task, bodyHtml:normalized };
   }
@@ -1928,6 +2207,8 @@ async function fillOne(task, opts) {
   }
   let session;
   try {
+    if (drafting && page.url.startsWith('https:') && await cdp.activate(page.id) === false)
+      return {ok:false,reason:'上传后未能切回本次草稿页，未写入'};
     if (task.platform === 'wechat') {
       const ready = await inspectWechatEditor(page, rule);
       if (!ready || !ready.ready) return { ok: false, reason: '微信推送失败：编辑页已变更，未写入内容，请重新打开编辑页' };
@@ -1943,7 +2224,7 @@ async function fillOne(task, opts) {
       if (session?.state !== 'ready') return {ok:false,reason:session?.reason || '无法识别平台保存状态，未写入'};
       // 首次输入就可能触发平台自动保存。中断时禁止后台再次写入同一篇。
       task.status = 'draft_unknown';
-      task.note = '正在写入平台，保存结果待核对，请勿重复推送';
+      task.note = WRITING_NOTE;
       task.updatedAt = Date.now();
       save(F_STORE,store);
     }
@@ -1955,7 +2236,10 @@ async function fillOne(task, opts) {
     onStep('正在写入标题与排版正文…');
     const r = await cdp.evaluate(page, PF.fillExpr(fillTask, rule), 90000);
     if (!r) return { ok: false, reason: '页面没有返回结果，请核对编辑页' };
-    if (r.reason) return { ok:false, reason:'排版核对未通过：' + r.reason + '。请到平台编辑页核对，未执行发布' };
+    if (r.reason) {
+      const reason = r.wechatBlocked ? r.reason : '排版核对未通过：' + r.reason + '。请到平台编辑页核对，未执行发布';
+      return { ok:false, reason:[reason,...extraDetail].join('；') };
+    }
     const detail = (Array.isArray(r.detail) ? r.detail.slice() : []).concat(extraDetail);
     if (!r.bodyWritten || (!r.titleWritten && task.title && (PF.pBy(task.platform) || {}).kind === 'article')) {
       return { ok: false, reason: '标题或正文写入失败，请核对页面。' + detail.join('；') };
@@ -1981,12 +2265,14 @@ async function fillOne(task, opts) {
       if (expected.length) detail.push('微信编辑器已核对 ' + state.images + ' 张配图');
     }
     let filled = r.filled || 0;
+    let coverPending = !!task.coverFile;
     if (task.coverFile) {
       const cov = IMP.resolveCoverFile(DATA, task.coverFile) || IMP.resolveMediaFile(DATA, task.coverFile);
       if (cov) {
         try {
           const cf = await uploadCoverForPlatform(page, task.platform, cov, rule, onStep);
           if (cf && cf.ok) {
+            coverPending = false;
             filled++;
             detail.push(cf.detail || '封面：已自动填入');
           } else {
@@ -2003,7 +2289,8 @@ async function fillOne(task, opts) {
       task.filledAt = Date.now();
       const saved = await savePlatformDraft(task,page,rule,session,onStep);
       if (!saved.ok) return {ok:false,filled,reason:[saved.reason,...detail].join('；')};
-      const warning = saved.layoutWarning ? '排版待核对，' + saved.layoutWarning : '';
+      const checks = [saved.layoutWarning && '排版', coverPending && '封面'].filter(Boolean);
+      const warning = checks.length ? checks.join('和') + '待核对' + (saved.layoutWarning ? '，' + saved.layoutWarning : '') : '';
       return {ok:true,draftSaved:true,filled,detail:[warning,saved.detail,...detail].filter(Boolean).join('；')};
     }
     if (filled > 0) return { ok: true, filled: filled, detail: detail.join('；') };
@@ -2098,7 +2385,7 @@ function prepareIncoming(b) {
     for (const key of ['draftSavedAt','previousStatus','publishedAt','publishSteps']) delete t[key];
     t.status = 'pending';
     t.createdAt = t.createdAt || Date.now();
-    t.note = '任务已接收，如中断请先核对平台再手动重试';
+    t.note = QUEUED_NOTE;
     delete t.filledAt;
   }
   compactTasksInPlace(tasks);
@@ -2645,7 +2932,7 @@ const server = http.createServer(async function (req, res) {
       const activeJob = Array.from(pushJobs.values()).find(job => job.status === 'running');
       return reply({
         activeJob,
-        ok: true, service: true, version:'2.5.4', tasksRevision, busy:fillBusy, browser: alive, browserName: browserName, tabs: tabs,
+        ok: true, service: true, version:'2.5.5', tasksRevision, busy:fillBusy, browser: alive, browserName: browserName, tabs: tabs,
         dockerMode: DOCKER_MODE, vncPort: VNC_PORT, authEnabled: auth.enabled,
         vncProtected: !!VNC_PORT && auth.enabled,
         backupCount: bks.length, lastBackupAt: bks.length ? bks[0].mtime : 0,

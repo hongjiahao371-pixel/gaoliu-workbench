@@ -134,7 +134,49 @@ def run():
               task={**article,"bodyHtml":'<table><tr><td>列一</td><td>列二</td></tr></table>'},expected="表格")
         blank='<input id="title"><div id="editor" contenteditable="true"></div>'
         img='<img src="https://example.invalid/test.gif">'
+        # 公众号可能接管粘贴后十几秒才渲染图文。沿用 check 的加速时钟，期间只能回读。
+        wx = {**styled, "platform":"wechat", "delivery":"draft",
+              "bodyHtml":styled["bodyHtml"] + ("<section>"+img+"</section>") * 34}
+        wx_page = ('<input id="title"><div id="ueditor_0">'
+                   '<div id="editor" class="ProseMirror" contenteditable="true"><p><br></p></div></div>')
+        wx_rules = node("console.log(JSON.stringify(P.pBy('wechat')))")
+
+        def slow_wechat(name, change="", expected="", manual=False):
+            handler = "event.preventDefault(); const field=document.getElementById('title');"
+            if manual:
+                handler += "setTimeout(()=>field.value='手改标题',6000);"
+            handler += "setTimeout(()=>{el.dataset.beforeBody=field.value;el.innerHTML=rich;" + change + "},12000);"
+            check(name,handler,task=wx,html=wx_page,selectors=wx_rules,paste_count=1,expected=expected)
+            prior = "手改标题" if manual else ""
+            if not manual:
+                assert page.get_attribute("#editor","data-before-body")==prior, name
+            assert page.input_value("#title") == (prior if expected else wx["title"]), name
+
+        slow_wechat("公众号 34 张图延迟落地仍只粘贴一次")
+        wx_read = node("console.log(JSON.stringify(P.readbackExpr(input,P.pBy('wechat'))))",wx)
+        assert page.evaluate(wx_read)["verified"] and page.locator("#editor img").count()==34
+        slow_wechat("公众号少一图不写标题","el.querySelector('img').remove();","33/34")
+        slow_wechat("公众号正文缺字不写标题","el.querySelector('p').remove();","不一致")
+        slow_wechat("公众号排版被清空不写标题","el.querySelectorAll('[style]').forEach(e=>e.removeAttribute('style'));","内联排版")
+        slow_wechat("公众号等待中保护手改标题",expected="标题",manual=True)
+        check("微信内容结构检测阻止粘贴时不自动点击，不误报样式丢失","""
+            event.preventDefault();
+            const dialog = document.createElement('div');
+            dialog.className = 'weui-desktop-dialog';
+            dialog.innerHTML = '内容结构检测 文字背景尽量不要使用渐变<button>取消</button><button>继续插入</button>';
+            window.dialogClicked = false;
+            dialog.onclick = () => window.dialogClicked = true;
+            document.body.append(dialog);
+            """, task=wx,html=wx_page,selectors=wx_rules,paste_count=1,expected="文字背景含渐变")
+        assert not page.evaluate('window.dialogClicked') and not page.input_value('#title')
+        check("微信始终未插入正文时提示检查原页","event.preventDefault();",task=wx,
+              html=wx_page,selectors=wx_rules,paste_count=1,expected="仍未显示正文")
+        assert not page.input_value('#title')
+
         cards={
+            "baijiahao":'<span class="bjh-image-container">'+img+
+                '<span class="bjh-image-helper bjh-clear-at-out-put" contenteditable="false"><span class="bjh-image-func-wrapper">'
+                '<span class="bjh-image-func-crop">编辑</span><span class="bjh-image-func-search">搜图</span></span></span></span>',
             "toutiao":'<div contenteditable="false"><div class="pgc-img-wrapper">'+img+
                 '<div class="editor-image-menu"><a class="editor-image-menu-item">编辑</a><a class="editor-image-menu-item">搜图</a></div></div>'
                 '<div class="pgc-img-caption-wrapper"><pre class="caption-textarea-pre"></pre></div></div>',
@@ -149,6 +191,23 @@ def run():
             check(platform+" 排除配图提示",handler,task=task,html=blank,paste_count=1)
             read=node("console.log(JSON.stringify(P.readbackExpr(input, "+json.dumps(rule)+")))",task)
             assert page.evaluate(read)["verified"]
+            if platform=="baijiahao":
+                page.evaluate("""()=>{
+                    const pic=editor.querySelector('.bjh-image-container');
+                    const holder=document.createElement('p');
+                    pic.replaceWith(holder);
+                    holder.append(pic);
+                    const tip=document.createElement('p');
+                    tip.className='bjh-image-caption ue_t';
+                    tip.dataset.bjhCaptionLength='18';
+                    tip.dataset.bjhCaptionText=tip.textContent='请点击输入图片描述（最多18字）';
+                    tip.dataset.bjhCaptionFor='image';
+                    holder.after(tip);
+                }""")
+                assert page.evaluate(read)["verified"]
+                page.evaluate("editor.querySelector('.bjh-image-caption').textContent='真实图注'")
+                assert "不一致" in page.evaluate(read)["reason"]
+                page.evaluate("editor.querySelector('.bjh-image-caption').remove()")
             page.evaluate("editor.querySelector('[contenteditable=false]').append('真实说明')")
             assert "不一致" in page.evaluate(read)["reason"]
             page.evaluate("editor.querySelector('img').remove()")

@@ -59,6 +59,11 @@ function checkEmpty(fields, titleOnly = false, platform = '', isHint = editorHin
   try {
     const { error, title, body } = fields;
     if (error) return { empty:false, reason:error };
+    // 已存的小黑盒文章重新打开时可能长时间显示空白，不能复用该页面写入。
+    if (platform === 'xiaoheihe' && typeof location !== 'undefined' && location.href !== 'about:blank' && location.hostname !== '127.0.0.1' &&
+        (location.origin !== 'https://creator.xiaoheihe.cn' ||
+         !/^\/creator\/editor\/draft\/article\/[\w-]+\/?$/.test(location.pathname)))
+      return { empty:false, reason:'请使用小黑盒新建文章页，已保留现有草稿' };
     if (!body || (titleOnly && !title)) return unknown;
     if (title && !isEmpty(title)) return { empty:false, reason:'平台标题框已有内容或状态不明，已停止以免覆盖原稿' };
     if (!titleOnly && !isEmpty(body)) return { empty:false, reason:'平台正文已有内容或状态不明，已停止以免覆盖原稿' };

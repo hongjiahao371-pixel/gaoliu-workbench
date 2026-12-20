@@ -104,7 +104,11 @@ def run():
         check('百家号已存在文案',s,'waiting')
         ev('document.querySelector(".word-count-holder div").innerText="保存中"')
         ev('document.querySelector(".word-count-holder div").innerText="已保存"')
-        check('百家号保存状态刷新',s,'saved',phase='check')
+        check('百家号本地自动保存不等于入箱',s,'waiting',phase='check')
+        s=init('<div class="foot-main"><span class="status">草稿将自动保存</span></div>','smzdm')
+        check('值得买将自动保存不能确认',s,'waiting')
+        ev('document.querySelector(".foot-main .status").innerText="草稿已保存"+String.fromCharCode(10)+new Date().toTimeString().slice(0,5)')
+        check('值得买底部时刻回执',s,'saved',phase='check')
         s=init('<div class="footer-draft-save"><span class="footer-tip-save">草稿将自动保存</span></div><span class="draft-tip-span"></span>','toutiao')
         ev('document.querySelector(".draft-tip-span").innerText="草稿已保存"')
         check('头条草稿提示无效',s,'waiting')
@@ -237,6 +241,18 @@ def run():
         show_receipt()
         check('微信已知稿件不可换编号',s,'manual',1,'check')
         check('微信主页不得匹配同名组合控件',init(wx_wrap,url='https://mp.weixin.qq.com/cgi-bin/home'),'manual')
+        xurl='https://creator.xiaoheihe.cn/creator/editor/draft/article/12345?draft_session_id=test'
+        xsave='<div class="cpt-editor__publish"><button class="editor-publish__save-draft"><svg viewBox="0 0 15 16"><path fill-rule="evenodd"></path></svg> 保存草稿</button><button class="editor-publish__btn main-btn">发布</button></div>'
+        s=init(xsave+status,'xiaoheihe',url=xurl)
+        check('小黑盒独立保存按钮',s,'waiting',1)
+        check('小黑盒只点一次',s,'waiting',1)
+        ev('draftState.innerText="草稿保存成功"')
+        check('小黑盒成功回执',s,'saved',1,'check')
+        for i,unsafe in enumerate([xsave.replace('<button class=', '<button data-action="publish" class=',1),
+            xsave.replace('<path ','<path onclick="published++" '), '<form>'+xsave+'</form>',
+            xsave.replace('cpt-editor__publish','other'), xsave.replace('save-draft','save-draft publish')]):
+            check('小黑盒控件变形 '+str(i),init(unsafe,'xiaoheihe',url=xurl),'manual')
+        check('小黑盒非文章页',init(xsave,'xiaoheihe',url='https://creator.xiaoheihe.cn/creator'),'manual')
         check('错误平台拒绝保存',init(save,expected='manual',url='http://127.0.0.1/__demo?platform=unknown'),'manual')
         assert not errors,errors
         print('PASS',len(checks),'offline Chrome draft checks,',len(expr),'preset routes')

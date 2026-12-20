@@ -870,6 +870,31 @@
       '<p style="margin:0 0 8px;font-size:13px;font-weight:700;color:' + accent + '">参考链接</p>' + items + '</section>';
   }
 
+  // 公众号的“内容结构检测”会在粘贴时拦住文字渐变。优先保留主题
+  // 自带的底色，荧光笔式高亮则取第一个非透明色。只处理标签内的样式。
+  function wechatSafeHtml(html) {
+    if (!/gradient\s*\(/i.test(html)) return html;
+    return html.replace(/<[a-z](?:"[^"]*"|'[^']*'|[^"'<>])*>/gi, function (tag) {
+      if (/^<(?:img|hr)\b/i.test(tag)) return tag;
+      return tag.replace(/(\sstyle\s*=\s*)?(?:"([^"]*)"|'([^']*)')/gi, function (attr, name, double, single) {
+        if (!name) return attr;
+        var quote = double == null ? "'" : '"';
+        var css = double == null ? single : double;
+        var hasBase = /(?:^|;)\s*background(?:-color)?\s*:\s*(?:#|rgba?\(|hsla?\()/i.test(css);
+        var result = css.replace(/(^|;)\s*background(?:-image)?\s*:\s*(?:-webkit-)?(?:repeating-)?(?:linear|radial|conic)-gradient\([^;]*/gi, function (decl, sep) {
+          var colors = decl.match(/#[\da-f]{3,8}\b|(?:rgb|hsl)a?\([\d\s.,%/+-]+\)/gi) || [];
+          var solid = colors.find(function (c) {
+            if (c[0] === '#') return !/^#(?:[\da-f]{3}0|[\da-f]{6}00)$/i.test(c);
+            var parts = c.slice(c.indexOf('(') + 1, -1).trim().split(/[,\s/]+/);
+            return parts.length !== 4 || parseFloat(parts[3]) !== 0;
+          });
+          return sep + (!hasBase && solid ? 'background-color:' + solid : '');
+        });
+        return name + quote + result + quote;
+      });
+    });
+  }
+
   function renderHtml(blocks, p, topics, summary, themeKey, opts) {
     opts = opts || {};
     var proxyPreview = !!opts.previewProxy;
@@ -1085,7 +1110,9 @@
       h += wrapGlBlock('end', endHtml, 'contenteditable="false"');
     }
     if (opts.copyMeta) h = h.replace(/ contenteditable="false"/g, '');
-    return isYidian ? h : '<section style="' + wrapCss + '">' + h + '</section>';
+    if (isYidian) return h;
+    var html = '<section style="' + wrapCss + '">' + h + '</section>';
+    return p && p.key === 'wechat' ? wechatSafeHtml(html) : html;
   }
 
   function renderPlain(blocks, p, topics, summary, opts) {
@@ -1666,6 +1693,7 @@
     buildShortTitleCandidates: buildShortTitleCandidates,
     truncateSmart: truncateSmart,
     renderHtml: renderHtml,
+    wechatSafeHtml: wechatSafeHtml,
     renderPlain: renderPlain,
     renderMarkdown: renderMarkdown,
     plainToHtml: plainToHtml,

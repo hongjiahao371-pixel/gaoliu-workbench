@@ -447,7 +447,7 @@ function editorCheckExpr(task, rule) {
 
 /* 按去空白后的字符位置核对章节、强调和分段，兼容 strong→带字重的 span、
    p→div/br、分拆文本节点等转换。忽略编辑器自身的 style，不拿空壳标签当成功。 */
-function inspectContent(root, expected, platform, isHint) {
+function inspectContent(root, expected, platform, isHint, decoded) {
   let text = '';
   const breaks = new Set(), headings = [], bold = [], styles = new Set();
   const blocks = { list:0, quote:0, table:0, code:0 }, code = [];
@@ -458,6 +458,19 @@ function inspectContent(root, expected, platform, isHint) {
   const codeStarts = [], paragraphs = new Map();
   // 仅回读时排除已知配图控件。不能跳过整个卡片，真实图片、说明和未知文字仍要核对。
   function imageControl(el) {
+    // 重新打开已保存的图文后，百家号在每张图下面插入一个可编辑的占位段。
+    // 保留用户改过的说明，及正文中与提示文字相同的普通段落。
+    if (platform === 'baijiahao' && !el.children.length &&
+        el.matches('p.bjh-image-caption.ue_t[data-bjh-caption-length="18"][data-bjh-caption-for]') &&
+        el.dataset.bjhCaptionFor && el.dataset.bjhCaptionText === '请点击输入图片描述（最多18字）' &&
+        el.textContent.trim() === el.dataset.bjhCaptionText)
+      return !!el.previousElementSibling?.querySelector('.bjh-image-container img');
+    if (platform === 'baijiahao' && !el.children.length &&
+        ((el.matches('span.bjh-image-func-crop') && el.textContent.trim() === '编辑') ||
+         (el.matches('span.bjh-image-func-search') && el.textContent.trim() === '搜图'))) {
+      const helper = el.closest('.bjh-image-helper.bjh-clear-at-out-put[contenteditable=false]');
+      return !!helper?.closest('.bjh-image-container')?.querySelector('img');
+    }
     if (platform === 'toutiao' && el.matches('a.editor-image-menu-item') &&
         /^(编辑|搜图)$/.test(el.textContent.trim()) && !el.children.length)
       return !!el.closest('.editor-image-menu')?.closest('div[contenteditable=false]')?.querySelector('.pgc-img-wrapper img');
@@ -488,7 +501,8 @@ function inspectContent(root, expected, platform, isHint) {
       const lazy = el.getAttribute('data-src') || '';
       const remote = /^(?:https?:)?\/\//i;
       if (!src && !lazy || /^\/api\/(?:media|cover)\//i.test(src || lazy) ||
-          (!expected && src && el.complete && !el.naturalWidth && !(remote.test(lazy) && lazy !== src))) broken++;
+          (!expected && src && el.complete && !el.naturalWidth && !(remote.test(lazy) && lazy !== src) &&
+           decoded?.get(el) !== src)) broken++;
       else if (!expected && !remote.test(src) && !remote.test(lazy)) pending++;
       return;
     }
@@ -586,7 +600,11 @@ async function fillInEditor(T, R, locate, inspect, checkDraft, isHint) {
   function readText(el) {
     return el.CodeMirror ? el.CodeMirror.getValue() : (el.value ?? el.innerText);
   }
-  const reviewDraft = T.draft && ['toutiao','zhihu','smzdm','xiaoheihe'].includes(T.platform);
+  const reviewDraft = T.draft && ['toutiao','zhihu','smzdm','xiaoheihe','baijiahao'].includes(T.platform);
+  // 微信长图文的粘贴可能先开始加载图片，稍后才整体插入正文。延长等待不放宽排版核对。
+  const wxDraft = T.platform === 'wechat' && T.draft && T.rich && !T.checkOnly;
+  const originalHref = wxDraft && location.href;
+  const started = Date.now();
   const paragraphCode = reviewDraft && ['toutiao','xiaoheihe'].includes(T.platform);
   async function writeRich(el) {
     guard();
@@ -641,6 +659,9 @@ async function fillInEditor(T, R, locate, inspect, checkDraft, isHint) {
   }
   function checkRich(src, dest) {
     const problems = [], notes = [], warnings = [];
+    // 百家号的 iframe 失焦时会在全文末尾追加一个光标占位符。
+    // 只在全文已逐字匹配时去掉这个额外字符，保留词内及 emoji 中的连接符。
+    if (T.platform === 'baijiahao' && dest.text === src.text + '\u200d') dest.text = src.text;
     // 仅手动发布的草稿允许平台重排视觉样式。内容、分段和配图仍须一致。
     const appearance = reviewDraft ? warnings : problems;
     if (src.text !== dest.text) problems.push('正文与原稿不一致，可能被截断、重复或未粘贴');
@@ -738,9 +759,14 @@ async function fillInEditor(T, R, locate, inspect, checkDraft, isHint) {
       else writeText(body, T.body);
     } catch (e) { return fail(e.message || '无法核对正文框，已停止写入'); }
   }
+  let lastRead;
+  const decoded = new WeakMap();
   function verify() {
     if (!body.isConnected) return { problems:['正文框已变化'] };
-    if (T.rich) return checkRich(src, inspect(body, false, T.platform, isHint));
+    if (T.rich) {
+      lastRead = inspect(body, false, T.platform, isHint, decoded);
+      return checkRich(src, lastRead);
+    }
     const normalize = value => String(value).replace(/\r\n?/g, '\n').replace(/\n+$/, '').replace(/\xa0/g, ' ');
     const value = normalize(readText(body));
     const source = normalize(T.body);
@@ -750,17 +776,112 @@ async function fillInEditor(T, R, locate, inspect, checkDraft, isHint) {
   }
   if (T.checkOnly) {
     // 发布前只读复核。页面异步过滤或同标题稿件发生变化后，不覆盖用户修改。
-    const result = verify();
+    let result = verify();
+    // 头条的旧预览有时保持 error，草稿中同一个已转存地址实际可用。
+    // 仅重读该平台的原始地址，不修改 DOM。换图、缺图和解码失败仍然拦截。
+    if (T.platform === 'toutiao' && T.draft && lastRead?.broken && lastRead.images === src.images &&
+        lastRead.text === src.text && location.origin === 'https://mp.toutiao.com') {
+      const failed = [...body.querySelectorAll('.pgc-img-wrapper .img-loading-container.success img.error')]
+        .filter(el => el.complete && !el.naturalWidth && /^https:\/\/image-tt-private\.toutiao\.com\//i.test(el.getAttribute('src')));
+      if (failed.length && failed.length <= 4) {
+        await Promise.race([wait(3500), Promise.all(failed.map(async el => {
+          const url = el.getAttribute('src');
+          const probe = new Image();
+          probe.src = url;
+          try {
+            await probe.decode();
+            if (probe.naturalWidth && el.isConnected && el.src === url && (!el.currentSrc || el.currentSrc === url))
+              decoded.set(el,url);
+          } catch (_) {}
+        }))]);
+        result = verify();
+        if (!result.problems.length) result.warnings.push('头条有预览加载失败，图片地址已重新加载通过，请在草稿箱复看');
+      }
+    }
     if (!title || readText(title).trim() !== T.title.trim()) result.problems.push('标题与原稿不一致');
     return { verified:!result.problems.length, reason:result.problems.join('，'),
       ...(result.warnings?.length ? { layoutWarning:result.warnings.join('，') } : {}) };
   }
   // 一些平台在事件结束后才异步过滤 HTML。首次读回通过后，再等标题写入和页面更新并复核。
   let result;
-  for (let i = 0; i < (T.rich ? (reviewDraft ? 42 : 14) : 3); i++) {
-    await wait(i < 2 ? 180 : 350);
+  const largeDraft = T.rich && T.draft && !T.checkOnly && src.images >= 10;
+  const zhihuImages = T.platform==='zhihu' && T.draft && T.rich && src.images && body.matches('.public-DraftEditor-content');
+  const attempts = wxDraft || largeDraft ? 54 : T.rich ? (reviewDraft ? 42 : 14) : 3;
+  for (let i = 0; i < attempts; i++) {
+    await wait(i < 2 ? 180 : (wxDraft || largeDraft) && i >= 14 ? 1000 : 350);
+    if (wxDraft) {
+      // 后台标签页的定时器可能被挂起。页面、编辑区或标题变化后不得继续写入。
+      if (location.href !== originalHref || !body.isConnected || !title?.isConnected)
+        return fail('公众号编辑页已变化，未填写标题，请核对原稿');
+      if (Date.now() - started > 50000)
+        return fail('公众号编辑页响应超时，未填写标题，请核对原稿');
+      const dialog = [...document.querySelectorAll('.weui-desktop-dialog,[role=dialog]')].find(el =>
+        el.offsetWidth && el.offsetHeight && !el.closest('[contenteditable=true]') &&
+        el.innerText.includes('内容结构检测') && el.innerText.includes('继续插入'));
+      if (dialog) {
+        const issue = dialog.innerText.includes('文字背景尽量不要使用渐变') ? '文字背景含渐变' : '请查看微信列出的段落';
+        return { ...fail('微信“内容结构检测”暂停了粘贴（' + issue + '）。请在原页处理，标题尚未填写，请勿重复推送'), wechatBlocked:true };
+      }
+    }
     result = verify();
     if (!result.problems.length) break;
+    // 懒加载的图片节点可能尚无 src。进入滚动加载流程后仍需重新完整核对。
+    if (zhihuImages && lastRead?.images === src.images && lastRead.text === src.text &&
+        (lastRead.broken || lastRead.pending)) break;
+  }
+  if (wxDraft && result.problems.length) {
+    if (!lastRead.text && !lastRead.images) {
+      return { ...fail('公众号编辑器仍未显示正文，未填写标题。请先检查原页是否有粘贴提示或延迟加载，不要重复推送'), wechatBlocked:true };
+    }
+    return fail('公众号正文未通过核对，未填写标题。' + result.problems.join('，'));
+  }
+  // 知乎草稿在后台可长时间保持零字，虽然 DOM 里已有全部图文。先触发
+  // 懒加载，并等编辑器自己的计数更新，再写标题。不能因为图片有 URL 就通过。
+  async function awaitZhihuImages(root) {
+    // 与前面的正文校验共用时间预算，给 90 秒 CDP 调用预留标题写入和最终复核时间。
+    const deadline = Math.min(Date.now() + 40000, started + 74000);
+    const session = window[Symbol.for('gaoliu.draft.feedback')];
+    let href = session?.key === 'zhihu' ? session.href : location.href;
+    const loaded = img => img.complete && img.naturalWidth > 0 &&
+      /^https:\/\/(?:(?:[\w-]+\.)*zhimg\.com|pic-private\.zhihu\.com)\//i.test(img.currentSrc || img.getAttribute('src') || '');
+    function zeroCounter() {
+      // 计数标签和数字可能在相邻的 span 中。只检查编辑器外可见的计数提示。
+      const walker = document.createTreeWalker(document.body, 4);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (!node.nodeValue.includes('字数')) continue;
+        let el = node.parentElement;
+        if (!el || root.contains(el) || el.closest('[contenteditable=true],input,textarea,script,style,[hidden],[aria-hidden=true]') ||
+            !el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})) continue;
+        for (let i = 0; i < 3 && el && !el.contains(root); i++, el = el.parentElement)
+          if (/字数\s*[：:]?\s*0(?!\d)/.test(el.innerText)) return true;
+      }
+      return false;
+    }
+    const seen = new Set();
+    while (Date.now() < deadline) {
+      if (!root.isConnected || document.visibilityState !== 'visible') return false;
+      if (location.href !== href) {
+        if (href !== 'https://zhuanlan.zhihu.com/write' ||
+            !/^https:\/\/zhuanlan\.zhihu\.com\/p\/\d+\/edit\/?$/.test(location.href)) return false;
+        href = location.href;
+      }
+      const imgs = [...root.querySelectorAll('img.Image')];
+      const pending = imgs.filter(img => !loaded(img));
+      if (imgs.length === src.images && !pending.length && !zeroCounter()) return true;
+      // 空 src 的懒加载节点也可能是 complete。先让每张待加载图进入视口，再复查慢图。
+      if (pending.length) {
+        let next = pending.find(img => !seen.has(img));
+        if (!next) { seen.clear(); next = pending[0]; }
+        seen.add(next);
+        next.scrollIntoView({block:'center',behavior:'instant'});
+      }
+      await wait(240);
+    }
+    return false;
+  }
+  if (zhihuImages) {
+    if (!await awaitZhihuImages(body)) return fail('知乎配图尚未加载完成或字数仍为零，请在当前编辑页检查正文，未填写标题');
+    result=verify();
   }
   if (result.problems.length) return fail(result.problems.join('，'));
   const writeTitle = !!(title && T.title);

@@ -49,6 +49,7 @@ function fixture(t, opt = {}) {
       if (expr.includes('var titleCE=')) { calls.clear++; return {}; }
       if (expr.includes('var T=')) {
         calls.fill++;
+        if (opt.onFill) return opt.onFill(expr);
         return { filled: 2, bodyWritten: !opt.titleOnly, titleWritten: true, detail: [] };
       }
       if (expr.includes('__glMediaPool') || expr.includes('__glChunkTmp')) return vm.runInContext(expr, browser);
@@ -81,6 +82,65 @@ test('平台识别仅依据域名及具体路径，保留子域名和本机自�
   assert.equal(PF.matchPlatform('https://juejin.cn/pinsfoo').key, 'juejin');
   assert.equal(PF.matchPlatform('https://example.test/?next=' + editor), null);
   assert.equal(PF.matchPlatform('https://mp.weixin.qq.com.example.test/'), null);
+});
+
+test('公众号选择唯一同名封面，不猜测首图，预览未更新时保留待核对', async t => {
+  const f = fixture(t);
+  const filePath = path.join(f.dir, 'cover.png');
+  fs.writeFileSync(filePath,png);
+  const cdp = vm.runInContext('cdp', f.context);
+  for (const scenario of ['wrong','duplicate','changed','unchanged','sticky','ok']) {
+    const clicks = [];
+    let phase = 'closed', items = [], backgroundImage = 'url(old)';
+    function item(name) {
+      return {
+        className:'', click(){ clicks.push(name); this.className='selected'; },
+        querySelector(s) {
+          if (s.includes('img-title')) return {getAttribute:()=>'',innerText:name};
+          if (s.includes('img-thumb')) return {style:{backgroundImage:'url(thumb)'}};
+          return null;
+        }
+      };
+    }
+    const dialog = {
+      getBoundingClientRect:()=>({width:460,height:370}),
+      querySelectorAll(s) {
+        if (s.includes('picker__item')) {
+          if (scenario === 'changed' && clicks.length) return [items[0]];
+          return items;
+        }
+        if (!s.includes('button')) return [];
+        const next = phase==='picker';
+        return [{innerText:next?'下一步':'确认',getBoundingClientRect:rect,click(){
+          clicks.push(next?'next':'confirm');
+          phase=next||scenario==='sticky'?'crop':'closed';
+          if (!next && scenario!=='unchanged') backgroundImage='url(new)';
+        }}];
+      }
+    };
+    const document = {
+      querySelector:()=>({style:{backgroundImage}}),
+      querySelectorAll:s=>s==='.weui-desktop-dialog' && phase!=='closed' ? [dialog] : []
+    };
+    cdp.evaluate = async (_,expr) => {
+      new vm.Script(expr);
+      if (expr.includes('a.js_imagedialog')) {phase='picker'; return {ok:true};}
+      return vm.runInNewContext(expr,{document});
+    };
+    cdp.setFileInputFiles = async (_,sel,files) => {
+      const name = path.basename(files[0]);
+      items=[item('old-'+name)];
+      if(scenario!=='wrong')items.push(item(name));
+      if(scenario==='duplicate')items.push(item(name));
+      return {ok:true};
+    };
+    const result = await f.context.uploadCoverForPlatform(f.page,'wechat',{filePath},{});
+    assert.equal(result.ok,scenario==='ok',scenario);
+    assert.ok(!clicks.some(c=>c.startsWith('old-')));
+    if(['wrong','duplicate'].includes(scenario)) assert.deepEqual(clicks,[]);
+    if(scenario==='changed') assert.equal(clicks.length,1);
+    if(['unchanged','sticky','ok'].includes(scenario)) assert.deepEqual(clicks.slice(1),['next','confirm']);
+  }
 });
 
 test('发布标题预检要求非空、一致，拒绝缺失、前缀和包含关系', () => {
@@ -139,6 +199,22 @@ test('只写入标题不能放行；缺失本地图片也不会清空编辑器',
   g.task.bodyHtml = '<img src="/api/media/missing.jpg">';
   assert.match((await g.fill()).reason, /本地图片缺失/);
   assert.equal(g.calls.clear, 0);
+});
+
+test('历史微信稿在推送副本中兼容渐变，区分图床成功和编辑器拦截', async t => {
+  const f = fixture(t,{ onFill(expr) {
+    assert.doesNotMatch(expr, /linear-gradient\(/);
+    assert.match(expr, /background-color:rgb\(209, 250, 229\)/);
+    return { wechatBlocked:true, reason:'微信“内容结构检测”暂停了粘贴' };
+  }});
+  const original = f.task.bodyHtml = f.task.bodyHtml.replace('样例正文',
+    '<strong style="background-image:linear-gradient(rgba(0, 0, 0, 0) 50%, rgb(209, 250, 229) 50%)">样例正文</strong>');
+  const r = await f.fill();
+  assert.equal(r.ok,false);
+  assert.match(r.reason,/内容结构检测.*图床 1\/1/);
+  assert.doesNotMatch(r.reason,/排版核对未通过/);
+  assert.equal(f.task.bodyHtml,original);
+  assert.equal(f.calls.fill,1);
 });
 
 test('无配图的微信文章仍核对标题和正文，无需上传会话', async t => {
