@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "稿流 · 小黑盒空卡片兼容",
+  "version": "1.0.0",
+  "content_scripts": [{
+    "matches": ["https://creator.xiaoheihe.cn/creator", "https://creator.xiaoheihe.cn/creator/*"],
+    "js": ["empty-cards.js"],
+    "world": "MAIN",
+    "run_at": "document_start"
+  }]
+}

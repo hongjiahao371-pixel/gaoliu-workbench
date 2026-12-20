@@ -18,3 +18,6 @@
 !formatter.js
 !importer.js
 !index.html
+!heybox/
+!heybox/manifest.json
+!heybox/empty-cards.js

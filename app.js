@@ -334,6 +334,8 @@ async function startOrReuseBrowser() {
     ];
     if (isLinux) {
       args.push('--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--start-maximized', '--window-size=1366,860', '--window-position=0,0');
+      // 仅用于稿流容器自己的 Chromium。站点内跳转和重新载入都会应用。
+      if (DOCKER_MODE) args.push('--load-extension=' + path.join(ROOT,'heybox'));
     }
     args.push('--new-window', DOCKER_MODE ? 'about:blank' : workbench);
     try {
@@ -1989,15 +1991,15 @@ async function confirmEditorDraft(task, page, rule, baseline, onStep) {
   return {ok:true,layoutWarning,detail:'已独立回读'+name+'草稿并核对标题、正文和配图，请手动发布'};
 }
 
-// 小黑盒保存成功会直接跳到草稿箱，原编辑器被销毁。只能在确认本次点击后，
-// 核对原标签和独立加载的列表。此路径不能证明网页编辑器能正常重新载入。
-async function confirmHeyboxList(task, page, listing, check, onStep) {
+// 小黑盒保存后跳到草稿箱，原编辑器被销毁。在独立列表中只点一次本次稿件的
+// 标题，等待编辑器重新加载并核对正文和图片。原草稿箱保留供用户手动处理。
+async function confirmHeyboxList(task, page, listing, check, onStep, rule) {
   const url = 'https://creator.xiaoheihe.cn/creator/drafts';
   if (task.platform !== 'xiaoheihe' || task.delivery !== 'draft' || !task.title?.trim() ||
       listing.id !== page.id || listing.url !== url || !check?.verified ||
       !/^https:\/\/creator\.xiaoheihe\.cn\/creator\/editor\/draft\/article\/[\w-]+\/?(?:\?[^#]*)?$/.test(page.url)) return null;
   const pending = {ok:false,reason:'已回到小黑盒草稿箱，未能唯一核对本次文章，请按标题检查，勿重复推送'};
-  function inspect(url,title) {
+  function inspect(url,title,open) {
     if (location.href !== url || navigator.onLine === false || document.readyState === 'loading') return false;
     const shown = el => el && el.offsetWidth && el.offsetHeight &&
       el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});
@@ -2008,39 +2010,77 @@ async function confirmHeyboxList(task, page, listing, check, onStep) {
       return shown(el) ? el.innerText.trim() : '';
     };
     const matches = rows.filter(r => shown(r) && value(r,'type')==='文章' && value(r,'content')===title);
-    return matches.length === 1 && matches[0] === rows[0] && /^上次编辑\s*刚刚$/.test(value(matches[0],'meta'));
+    if (matches.length !== 1 || matches[0] !== rows[0] || !/^上次编辑\s*刚刚$/.test(value(matches[0],'meta'))) return false;
+    if (open) {
+      const label = matches[0].querySelector('.creator-drafts__content');
+      const control = 'a,button,input,form,[role=button],[contenteditable=true],[onclick]';
+      if (label.closest(control) || label.querySelector(control) || label.textContent.trim() !== title) return false;
+      label.click();
+    }
+    return true;
   }
-  const expr = '('+inspect.toString()+')(...'+JSON.stringify([url,task.title.trim()])+')';
-  const read = async pg => pg?.url === url && await cdp.evaluate(pg,expr,3000) === true;
-  let id;
+  function images(href, count) {
+    if (location.href !== href || navigator.onLine === false || document.readyState === 'loading') return false;
+    const body = document.querySelector('.article__edit-content--inner .ProseMirror');
+    if (!body?.offsetWidth || !body.innerText.trim()) return false;
+    const pics = [...body.querySelectorAll('img:not(.ProseMirror-separator)')];
+    if (pics.length !== count) return false;
+    const pending = pics.find(el => !el.complete || !el.naturalWidth ||
+      !/^https:\/\/imgheybox\d*\.max-c\.com\//i.test(el.currentSrc || el.src));
+    if (pending) pending.scrollIntoView({block:'center',behavior:'instant'});
+    return !pending;
+  }
+  const read = async (pg, open=false) => pg?.url === url && await cdp.evaluate(pg,
+    '('+inspect.toString()+')(...'+JSON.stringify([url,task.title.trim(),open])+')',3000) === true;
+  const count = task.rich ? (task.bodyHtml?.match(/<img\b/gi)||[]).length : 0;
+  const editor = /^https:\/\/creator\.xiaoheihe\.cn\/creator\/editor\/edit\/article\/\d+\/?$/;
+  const unread = {ok:false,reason:'已在小黑盒草稿箱找到本次标题，但未能回读完整图文。若编辑页空白请勿保存或重推'};
+  let id, clicked=false, href, verified=false;
   try {
     onStep('已返回小黑盒草稿箱，正在核对新存入的文章标题…');
     const existing = new Set((await cdp.pages()).map(p=>p.id));
     const opened = await cdp.openTab(url);
     if (!opened || existing.has(opened) || opened === listing.id) return pending;
     id = opened;
-    for (let i=0;i<18;i++) {
+    const deadline = Date.now()+35000;
+    for (let i=0;i<70 && Date.now()<deadline;i++) {
       await sleep(500);
       const original = await findDraftTab(task);
       if (original?.id !== listing.id || original.url !== url) break;
       const copy = (await cdp.pages()).find(p=>p.id === id);
       if (!copy || copy.url === 'about:blank') continue;
-      if (copy.url !== url) break;
-      if (await read(copy) && await read(original)) {
-        return {ok:true,layoutWarning:check.layoutWarning,detail:'已在小黑盒草稿箱核对刚存入的文章标题。若重新打开显示空白，请勿保存或重推，先在客户端核对图文'};
+      if (!clicked) {
+        if (copy.url !== url) break;
+        if (await read(original) && await read(copy,true)) {
+          clicked = true;
+          onStep('正在重新打开小黑盒草稿，核对标题、正文和配图…');
+        }
+        continue;
       }
+      if (!href && copy.url === url) continue;
+      if (!editor.test(copy.url) || (href && href !== copy.url)) break;
+      href = copy.url;
+      const ready = '('+images.toString()+')(...'+JSON.stringify([href,count])+')';
+      if (!await cdp.evaluate(copy,ready,3500)) continue;
+      const proof = await cdp.evaluate(copy,PF.readbackExpr(task,rule),7000);
+      if (!proof?.verified || !await cdp.evaluate(copy,ready,3500)) continue;
+      const last = await findDraftTab(task);
+      if (last?.id !== listing.id || last.url !== url) break;
+      verified = true;
+      const layoutWarning = [...new Set([check.layoutWarning,proof.layoutWarning].filter(Boolean))].join('，');
+      return {ok:true,layoutWarning,detail:'已重新打开小黑盒草稿，核对文章标题、正文和 '+count+' 张配图，请手动发布'};
     }
-  } catch (_) { return pending; }
+  } catch (_) { return clicked ? unread : pending; }
   finally {
     if (id) {
       try {
         const pages = await cdp.pages();
-        if (pages.some(p=>p.id===id && p.url===url)) await cdp.closeTab(id);
+        if (pages.some(p=>p.id===id && (p.url===url || (verified && p.url===href)))) await cdp.closeTab(id);
         if (pages.some(p=>p.id===listing.id && p.url===url)) await cdp.activate(listing.id);
       } catch (_) {}
     }
   }
-  return pending;
+  return clicked ? unread : pending;
 }
 
 async function savePlatformDraft(task, page, rule, baseline, onStep) {
@@ -2062,7 +2102,7 @@ async function savePlatformDraft(task, page, rule, baseline, onStep) {
     await sleep(zhihu && n >= 10 ? 1100 : 550);
     const target = await current();
     if (task.platform === 'xiaoheihe' && result.clicked && target.url !== page.url) {
-      const listed = await confirmHeyboxList(task,page,target,check,onStep);
+      const listed = await confirmHeyboxList(task,page,target,check,onStep,rule);
       if (listed) return listed;
     }
     result = await cdp.evaluate(target,draftExpr(task.platform,'check',baseline),4000);
@@ -2932,7 +2972,7 @@ const server = http.createServer(async function (req, res) {
       const activeJob = Array.from(pushJobs.values()).find(job => job.status === 'running');
       return reply({
         activeJob,
-        ok: true, service: true, version:'2.5.5', tasksRevision, busy:fillBusy, browser: alive, browserName: browserName, tabs: tabs,
+        ok: true, service: true, version:'2.5.6', tasksRevision, busy:fillBusy, browser: alive, browserName: browserName, tabs: tabs,
         dockerMode: DOCKER_MODE, vncPort: VNC_PORT, authEnabled: auth.enabled,
         vncProtected: !!VNC_PORT && auth.enabled,
         backupCount: bks.length, lastBackupAt: bks.length ? bks[0].mtime : 0,

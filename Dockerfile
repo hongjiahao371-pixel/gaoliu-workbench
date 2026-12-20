@@ -39,6 +39,7 @@ RUN if [ -n "$DEBIAN_MIRROR" ]; then \
 WORKDIR /app
 
 COPY app.js auth.js auth-cli.js remote.js account.js login.html drafts.js draft_guard.js storage.js ai.js style_cloner.js cdp.js platform.js formatter.js importer.js index.html docker-entrypoint.sh ./
+COPY heybox/ ./heybox/
 
 RUN sed -i 's/\r$//' /app/docker-entrypoint.sh && \
     chmod +x /app/docker-entrypoint.sh && \

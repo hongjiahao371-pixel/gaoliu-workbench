@@ -6,6 +6,61 @@ const { execFileSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const { CDP } = require('./cdp');
 const wait=n=>new Promise(r=>setTimeout(r,n)), base='http://127.0.0.1:8787';
+// 仅由 docker-smoke.sh 在 --network none 内运行。为模拟页面提供本地固定数据，
+// 验证打包后的 Chromium 真正加载了兼容脚本，不触及平台或任何现有草稿。
+async function checkHeybox(c) {
+  const host='https://creator.xiaoheihe.cn';
+  const pageUrl=host+'/creator/editor/edit/article/123';
+  const info='https://api.xiaoheihe.cn/bbs/app/link/edit/info?link_id=123';
+  const cards='https://api.xiaoheihe.cn/game/link/card_data?post_card_ids=';
+  const id=await c.openTab('about:blank');
+  const pg=(await c.pages()).find(x=>x.id===id);
+  assert(pg && pg.url==='about:blank');
+  const ws=new WebSocket(pg.webSocketDebuggerUrl);
+  let count=0,seq=0;
+  const send=(method,params)=>ws.send(JSON.stringify({method,params,id:++seq}));
+  try {
+    await require('node:events').once(ws,'open');
+    ws.addEventListener('message',ev=>{
+      const m=JSON.parse(ev.data);
+      if(m.method!=='Fetch.requestPaused')return;
+      const {requestId,request}=m.params;
+      const reply=(mime,text)=>send('Fetch.fulfillRequest',{requestId,responseCode:200,
+        responseHeaders:[{name:'Content-Type',value:mime},{name:'Access-Control-Allow-Origin',value:host}],
+        body:Buffer.from(text).toString('base64')});
+      if(request.method==='GET' && request.url===pageUrl)
+        return reply('text/html','<title>offline-test</title>');
+      if(request.method==='GET' && request.url===info)
+        return reply('application/json',JSON.stringify({status:'ok',result:{link:{text:'[{"type":"html","text":"test"}]'}}}));
+      if(request.url===cards)count++;
+      send('Fetch.failRequest',{requestId,errorReason:'Failed'});
+    });
+    send('Fetch.enable',{patterns:[{urlPattern:'*'}]});
+    send('Page.navigate',{url:pageUrl});
+    for(let i=0;i<40;i++) {
+      await wait(150);
+      if(await c.evaluate(pg,'document.title==="offline-test"').catch(()=>false))break;
+    }
+    assert.equal(await c.evaluate(pg,'document.title'),'offline-test');
+    const result=await c.evaluate(pg,'('+ (async (info,cards)=>{
+      const get=url=>new Promise(resolve=>{
+        const xhr=new XMLHttpRequest();
+        xhr.open('GET',url,true);
+        xhr.onload=()=>resolve(JSON.parse(xhr.responseText));
+        xhr.onerror=()=>resolve(null);
+        xhr.send();
+      });
+      await get(info);
+      return get(cards);
+    }).toString()+')(...'+JSON.stringify([info,cards])+')');
+    assert.deepEqual(result,{result:{tool_cards:[]}},'Chromium did not apply the empty-card compatibility script');
+    assert.equal(count,0);
+    console.log('Heybox empty-card handling in isolated Chromium OK');
+  } finally {
+    ws.close();
+    await c.closeTab(id);
+  }
+}
 let session='';
 async function request(url,body,expected=200,cookie=session){
   const res=await fetch(base+url,{method:body?'POST':'GET',headers:{cookie,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
@@ -26,6 +81,7 @@ async function request(url,body,expected=200,cookie=session){
   await request('/api/store',null,401);await request('/remote/vnc.html',null,401);
   console.log('anonymous UI, API, VNC OK');
   assert.equal(start.initialized, false);
+  await checkHeybox(c);
   const pass=crypto.randomBytes(24).toString('hex');
   const setupKey=execFileSync(process.execPath, ['auth-cli.js','init'], {encoding:'utf8'}).trim();
   await request('/api/auth/setup',{username:'offline_owner',password:pass,setupKey});
