@@ -258,6 +258,28 @@ def run():
         check('小黑盒只点一次',s,'waiting',1)
         ev('draftState.innerText="草稿保存成功"')
         check('小黑盒成功回执',s,'saved',1,'check')
+        # 从空白文章开始，首次输入后站点才补上会话。新增参数本身不是保存回执。
+        bare = 'https://creator.xiaoheihe.cn/creator/editor/draft/article/abc-123_def'
+        assigned = bare+'?draft_session_id=8ec71a26-6afe-4e40-922b-4546eeaca071'
+        s=init(xsave+status,'xiaoheihe',url=bare)
+        change_url(assigned)
+        check('同一小黑盒新稿补会话后继续点存草稿',s,'waiting',1)
+        check('会话变化本身不意味着已保存',s,'waiting',1,'check')
+        check('再次核对不重复存小黑盒草稿',s,'waiting',1)
+        change_url(assigned+'x')
+        check('保存后不能换会话',s,'manual',1,'check')
+        for bad in [assigned.replace('abc-123_def','another'),assigned.replace('/draft/','/edit/'),
+                    bare+'?draft_session_id=',bare+'?draft_session_id=a%2Fb',bare+'?id=123',
+                    assigned+'&draft_session_id=test',assigned+'&source=other',assigned+'#other']:
+            s=init(xsave+status,'xiaoheihe',url=bare)
+            change_url(bad)
+            check('小黑盒异常跳转不点存稿 '+bad,s,'manual')
+        s=init(xsave+status,'xiaoheihe',url=assigned)
+        change_url(assigned+'x')
+        check('写入前已有的会话不可替换',s,'manual')
+        s=init(xsave.replace('save-draft','save-draft publish'),'xiaoheihe',url=bare)
+        change_url(assigned)
+        check('新增会话不能放宽控件检查',s,'manual')
         for i,unsafe in enumerate([xsave.replace('<button class=', '<button data-action="publish" class=',1),
             xsave.replace('<path ','<path onclick="published++" '), '<form>'+xsave+'</form>',
             xsave.replace('cpt-editor__publish','other'), xsave.replace('save-draft','save-draft publish')]):

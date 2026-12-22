@@ -141,7 +141,12 @@ function draftInPage({ key, phase, id, hosts }) {
   if (ctx.createdHref && ctx.createdHref !== location.href) return reply('manual', '编辑页切换了草稿，请手动核对');
   if (ctx.href !== location.href) {
     const old = new URL(ctx.href);
-    const added = ['draft_id','draftId','article_id','articleId','id'].some(k => {
+    // 小黑盒空白文章已有路径编号，首次输入才可能追加会话参数。只接受同一
+    // 文档、同一编号的一次追加，不接受替换会话、其他参数或切换到已存稿。
+    const heyboxSession = key === 'xiaoheihe' && ctx.touched &&
+      /^https:\/\/creator\.xiaoheihe\.cn\/creator\/editor\/draft\/article\/[\w-]+\/?$/.test(ctx.href) &&
+      /^\?draft_session_id=[\w-]{1,128}$/.test(url.search) && url.href === ctx.href + url.search;
+    const added = key !== 'xiaoheihe' && ['draft_id','draftId','article_id','articleId','id'].some(k => {
       if (old.searchParams.has(k) || !/^[\w-]+$/.test(url.searchParams.get(k) || '')) return false;
       const next = new URL(url.href);
       next.searchParams.delete(k);
@@ -163,9 +168,10 @@ function draftInPage({ key, phase, id, hosts }) {
       /^\d+$/.test(url.searchParams.get('appmsgid')) && !url.searchParams.has('isNew') &&
       ((!old.searchParams.has('appmsgid') && old.searchParams.get('isNew') === '1') ||
        old.searchParams.get('appmsgid') === url.searchParams.get('appmsgid'));
-    if (old.origin !== url.origin || !(added || zhihuDraft || wxDraft)) return reply('manual', '编辑页地址已改变，请前往平台核对草稿');
+    if (old.origin !== url.origin || !(added || zhihuDraft || wxDraft || heyboxSession)) return reply('manual', '编辑页地址已改变，请前往平台核对草稿');
     ctx.createdHref = location.href;
-    if (!ctx.saved) {
+    // 分配会话不能当作一次保存。继续下方的弹窗、按钮和防重复点击检查。
+    if (!ctx.saved && !heyboxSession) {
       const waiting = reply('waiting', '平台已更新编辑页地址，仍需等待保存提示');
       if (wxDraft && !ctx.saving && !old.searchParams.has('appmsgid')) waiting.wechatCreated = true;
       return waiting;
