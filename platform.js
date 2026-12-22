@@ -455,7 +455,7 @@ function inspectContent(root, expected, platform, isHint, decoded) {
   const properties = Object.keys(typography);
   const visual = properties.concat(['backgroundColor','textAlign','borderLeftColor','marginTop','paddingLeft','fontFamily']);
   let images = 0, broken = 0, pending = 0;
-  const codeStarts = [], paragraphs = new Map();
+  const codeStarts = [], paragraphs = new Map(), pictures = [];
   // 仅回读时排除已知配图控件。不能跳过整个卡片，真实图片、说明和未知文字仍要核对。
   function imageControl(el) {
     // 重新打开已保存的图文后，百家号在每张图下面插入一个可编辑的占位段。
@@ -497,6 +497,7 @@ function inspectContent(root, expected, platform, isHint, decoded) {
     const tag = el.tagName;
     if (tag === 'IMG') {
       images++;
+      pictures.push(el);
       const src = el.getAttribute('src') || '';
       const lazy = el.getAttribute('data-src') || '';
       const remote = /^(?:https?:)?\/\//i;
@@ -556,7 +557,83 @@ function inspectContent(root, expected, platform, isHint, decoded) {
   for (const node of root.childNodes) visit(node, false, false, {}, false);
   breaks.delete(0);
   breaks.delete(text.length);
-  return { text, breaks, headings, bold, styles, typography, blocks, code, codeStarts, paragraphs, images, broken, pending };
+  return { text, breaks, headings, bold, styles, typography, blocks, code, codeStarts, paragraphs, images, pictures, broken, pending };
+}
+
+// 仅供会破坏 pre 的三个草稿编辑器使用。图片留在当前标签页的分片池里，
+// 回读只传同一份轻量 HTML。原稿和其他平台始终保留可复制的代码。
+function renderDraftCode(html, prefix) {
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d');
+  const pool = window.__glMediaPool || (window.__glMediaPool = Object.create(null));
+  const width = 1440, lineHeight = 62, perCard = 30, left = 166;
+  const font = '40px "DejaVu Sans Mono",Consolas,monospace';
+  const parts = new Intl.Segmenter(undefined, {granularity:'grapheme'});
+  let count = 0, blocks = 0, size = 0;
+  for (const pre of template.content.querySelectorAll('pre')) {
+    if (pre.querySelector('img,iframe,video,table,pre,script,style')) return {error:'代码块中有不能转成文字的内容'};
+    for (const br of pre.querySelectorAll('br')) br.replaceWith('\n');
+    const text = pre.textContent.replace(/\r\n?/g,'\n').replace(/\xa0/g,' ');
+    if (!text.trim() || (size += text.length) > 60000) return {error:'代码块为空或过长，请检查原稿'};
+    blocks++;
+    ctx.font = font;
+    const rows = [];
+    // 超长行按字形折行，续行使用标记，不改变下一行的行号。保留空行和缩进。
+    for (const [i,line] of text.split('\n').entries()) {
+      let s = '', n = String(i + 1), used = 0, col = 0;
+      for (const {segment} of parts.segment(line)) {
+        const word = segment === '\t' ? ' '.repeat(4 - col % 4) : segment;
+        const w = ctx.measureText(word).width;
+        if (used + w > width - left - 48 && s) {
+          rows.push([n,s]);
+          s = ''; n = '↳'; used = 0;
+        }
+        s += word; used += w; col += word.length;
+      }
+      rows.push([n,s]);
+      if (rows.length > perCard * 32) return {error:'代码图过多，请分篇保存'};
+    }
+    const fragment = document.createDocumentFragment();
+    for (let start = 0; start < rows.length; start += perCard) {
+      if (++count > 32) return {error:'代码图过多，请分篇保存'};
+      const lines = rows.slice(start,start + perCard);
+      canvas.width = width;
+      canvas.height = lines.length * lineHeight + 88;
+      ctx.fillStyle = '#112037';
+      ctx.fillRect(0,0,width,canvas.height);
+      ctx.fillStyle = '#344866';
+      ctx.fillRect(left - 32,32,2,canvas.height - 64);
+      ctx.textBaseline = 'middle';
+      lines.forEach(([n,s],i) => {
+        const y = 44 + (i + .5) * lineHeight;
+        ctx.fillStyle = '#95bada';
+        ctx.textAlign = 'right';
+        ctx.font = '31px monospace';
+        ctx.fillText(n,left - 58,y);
+        ctx.textAlign = 'left';
+        ctx.font = font;
+        ctx.fillStyle = '#f0f6ff';
+        ctx.fillText(s,left,y,width - left - 42);
+      });
+      const src = '/api/media/' + prefix + '-' + count + '.png';
+      const data = canvas.toDataURL('image/png');
+      if (!data.startsWith('data:image/png;base64,')) return {error:'代码图生成失败'};
+      pool[src] = data;
+      const block = document.createElement('section'), img = document.createElement('img');
+      img.setAttribute('src',src);
+      img.setAttribute('data-gl-card', width + '/' + canvas.height);
+      img.style.cssText = 'display:block;width:100%;height:auto;margin:12px auto';
+      block.append(img);
+      fragment.append(block);
+    }
+    pre.replaceWith(fragment);
+  }
+  return {html:template.innerHTML,count,blocks};
+}
+function codeCardsExpr(html, prefix) {
+  return '(' + renderDraftCode.toString() + ')(...' + JSON.stringify([html,prefix]) + ')';
 }
 
 async function fillInEditor(T, R, locate, inspect, checkDraft, isHint) {
@@ -793,7 +870,19 @@ async function fillInEditor(T, R, locate, inspect, checkDraft, isHint) {
     if (!body.isConnected) return { problems:['正文框已变化'] };
     if (T.rich) {
       lastRead = inspect(body, false, T.platform, isHint, decoded);
-      return checkRich(src, lastRead);
+      const checked = checkRich(src, lastRead);
+      if (T.draft && T.verifyCards) {
+        // 头条会在每个可见预览之前插入隐藏副本。与配图计数共用同一遍 DOM 遍历。
+        for (const [i,picture] of src.pictures.entries()) {
+          const card = picture.getAttribute('data-gl-card');
+          if (!card) continue;
+          const img = lastRead.pictures[i], [w,h] = card.split('/').map(Number);
+          if (!img?.naturalWidth || !img.naturalHeight || Math.abs(img.naturalWidth*h/(img.naturalHeight*w)-1) > .02)
+            checked.problems.push('第 ' + (i+1) + ' 张代码图未加载或比例已改变');
+          if (!T.checkOnly && img && !img.naturalWidth) img.scrollIntoView({block:'center',behavior:'instant'});
+        }
+      }
+      return checked;
     }
     const normalize = value => String(value).replace(/\r\n?/g, '\n').replace(/\n+$/, '').replace(/\xa0/g, ' ');
     const value = normalize(readText(body));
@@ -935,7 +1024,7 @@ function editorExpr(task, rule, checkOnly) {
   const guard = draft ? checkEmpty.toString() : 'null';
   const data = {
     checkOnly, draft:task.delivery === 'draft', platform:task.platform || '', title:task.title || '', body:task.body || '', html:task.bodyHtml || '',
-    requireTitle:(draft || !!task.title) && pBy(task.platform)?.kind === 'article', rich:!!task.rich, markdown:!!task.markdown
+    requireTitle:(draft || !!task.title) && pBy(task.platform)?.kind === 'article', rich:!!task.rich, markdown:!!task.markdown, verifyCards:!!task.verifyCards
   };
   return '(async function(){var T=' + JSON.stringify(data) + ';var R=' + JSON.stringify(rule || {}) +
     ';return (' + fillInEditor.toString() + ')(T,R,(' + findEditors.toString() + '),(' + inspectContent.toString() + '),(' + guard + '),(' + editorHint.toString() + '));})()';
@@ -1049,4 +1138,4 @@ function pageStateExpr(beforeUrl, baseline) {
     '})()';
 }
 
-module.exports = { PLATFORMS, pBy, matchPlatform, scrapeExpr, findEditors, editorCheckExpr, fillExpr, readbackExpr, pickStartExpr, PICK_READ, PICK_CANCEL, precheckExpr, clickExpr, PAGE_BASELINE_EXPR, pageStateExpr };
+module.exports = { PLATFORMS, pBy, matchPlatform, scrapeExpr, findEditors, editorCheckExpr, fillExpr, readbackExpr, codeCardsExpr, pickStartExpr, PICK_READ, PICK_CANCEL, precheckExpr, clickExpr, PAGE_BASELINE_EXPR, pageStateExpr };

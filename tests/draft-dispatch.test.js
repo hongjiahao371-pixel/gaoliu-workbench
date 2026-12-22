@@ -67,7 +67,7 @@ async function start(t, { settings = {}, tasks = [] } = {}) {
         case 'save':
           if (editor.pause) await new Promise(resolve => { editor.resume = resolve; });
           if (editor.disconnect) throw new Error('模拟保存时断开');
-          return editor.save;
+          return editor.onSave?.() || editor.save;
         case 'check': return editor.onCheck?.() || editor.check;
         default:
           unexpected.push(String(expr).slice(0, 70));
@@ -357,6 +357,29 @@ test('封面缺失时保留草稿回执，突出待核对项，不触发重推',
     await api('tasks',{retryId:task.id},409);
   }
   assert.equal(actions().filter(a=>a==='save').length,2);
+});
+
+test('百家号只在尚未点击且缓存空闲后继续，等待期间改稿就停止', async t => {
+  const { api, editor, disk } = await start(t);
+  let clicks=0, busy=true, waiting=false;
+  editor.onSave=()=>{
+    if (busy) return {state:'waiting',clicked:false,awaitingIdle:true};
+    clicks++;
+    return {state:'waiting',clicked:true};
+  };
+  editor.onCheck=()=>{
+    if (busy) { busy=false; return {state:'waiting',clicked:false}; }
+    if (!waiting) { waiting=true; return {state:'waiting',clicked:true}; }
+    return {state:'saved',clicked:true};
+  };
+  await api('tasks',{tasks:[sample('b','baijiahao')]});
+  assert.equal(disk()[0].status,'draft_saved');
+  assert.equal(clicks,1);
+  busy=true;
+  editor.readbacks=[{verified:true},{verified:false}];
+  await api('tasks',{tasks:[sample('c','baijiahao')]});
+  assert.equal(disk()[0].status,'draft_unknown');
+  assert.equal(clicks,1);
 });
 
 test('草稿需有平台回执才标记保存，同时保留最终排版提示', async t => {

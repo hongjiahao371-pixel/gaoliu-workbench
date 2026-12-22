@@ -174,6 +174,8 @@ function draftInPage({ key, phase, id, hosts }) {
   // 百家号页脚的「已保存」只代表当前编辑缓存，必须显式存草稿才会进入作品管理。
   if (ctx.saved && (key !== 'baijiahao' || ctx.clicked))
     return reply('saved', ctx.clicked ? '平台已确认保存草稿，请手动发布' : '平台已确认自动保存，请手动发布');
+  if (key === 'baijiahao' && ctx.saving && !ctx.clicked)
+    return {...reply('waiting', '百家号正在保存编辑缓存'), awaitingIdle:true};
   if (ctx.clicked || ctx.saving || phase === 'check') return reply('waiting', '正在等待平台确认草稿，请勿重复点击');
   if ([...document.querySelectorAll(dialog)].some(visible)) return reply('manual', '编辑页有弹窗，请先手动处理');
 

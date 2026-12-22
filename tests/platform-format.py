@@ -238,6 +238,40 @@ def run():
             assert "不一致" in page.evaluate(read)["reason"]
             page.evaluate("editor.querySelector('img').remove()")
             assert "有效配图" in page.evaluate(read)["reason"]
+        # 在真 Canvas 上记录绘制指令，并检查分片、隐藏副本、错图及缺图。
+        page.evaluate("""()=>{
+          const draw=CanvasRenderingContext2D.prototype.fillText;
+          window.rows=[];
+          CanvasRenderingContext2D.prototype.fillText=function(...args) {
+            if(this.textAlign==='left') rows.push(args[0]);
+            return draw.apply(this,args);
+          };
+        }""")
+        def render(source):
+            return page.evaluate(node("console.log(JSON.stringify(P.codeCardsExpr(input,'test')))",source))
+        card=render('<pre><code>if a &lt; 1:<br>    run()\n\n\t结束</code></pre>')
+        assert page.evaluate("rows")==['if a < 1:', '    run()', '', '    结束']
+        assert card['count']==1 and '1440/336' in card['html'] and '<pre' not in card['html']
+        png=page.evaluate("window.__glMediaPool['/api/media/test-1.png']")
+        assert png.startswith('data:image/png;base64,')
+        page.route('https://example.invalid/code.png',lambda r:r.fulfill(content_type='image/png',body=b64decode(png.split(',')[1])))
+        assert render('<pre>'+'行\n'*30+'</pre><pre>第二段</pre>')['count']==3
+        assert render('<pre><img src="x"></pre>').get('error')
+        for platform in ['toutiao','baijiahao','xiaoheihe']:
+            body_html='<p>开始</p>'+img+card['html']+'<p>末段</p>'
+            task={**article,'platform':platform,'delivery':'draft','verifyCards':True,'bodyHtml':body_html}
+            read=node("console.log(JSON.stringify(P.readbackExpr(input, "+json.dumps(rule)+")))",task)
+            page.set_content(blank)
+            page.fill('#title',task['title'])
+            page.evaluate('(html)=>editor.innerHTML=html',body_html.replace('/api/media/test-1.png','https://example.invalid/code.png'))
+            page.evaluate('()=>Promise.all([...editor.querySelectorAll("img")].map(i=>i.decode()))')
+            page.evaluate('()=>editor.insertAdjacentHTML("afterbegin",'+json.dumps('<div style="display:none">'+img+'</div>')+')')
+            assert page.evaluate(read)['verified']
+            page.evaluate("()=>{editor.querySelectorAll('img')[2].src='https://example.invalid/test.gif'}")
+            assert '代码图' in page.evaluate(read)['reason']
+            page.evaluate("()=>editor.querySelectorAll('img')[2].remove()")
+            assert '有效配图' in page.evaluate(read)['reason']
+            cases.append(platform+' 代码图回读')
         for platform in ["toutiao","xiaoheihe"]:
             task={**article,"platform":platform,"delivery":"draft","bodyHtml":'<p style="color:red">段落</p><pre>if a:\n    run()\n\nend</pre>'}
             check(platform+" 保留代码换行缩进",accept+"el.firstChild.removeAttribute('style')",task=task,html=blank)

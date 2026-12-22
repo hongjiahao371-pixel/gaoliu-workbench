@@ -1174,7 +1174,7 @@
         <span class="ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1Z"/></svg></span>
         账号与设置
       </div>
-      <div class="ver"><span>v2.5.7 · NAS 工作台</span></div>
+      <div class="ver"><span>v2.5.8 · NAS 工作台</span></div>
     </div>
   </aside>
   <div class="main">
@@ -2562,6 +2562,20 @@ function paintWbStats(){
   var blocks=FMT.parseMarkdown(raw).length;
   var mins=raw.length?Math.max(1,Math.ceil(raw.length/420)):0;
   el.textContent=raw.length+' 字 · '+blocks+' 段'+(imgs?' · '+imgs+' 张图':'')+(mins?' · 约 '+mins+' 分钟阅读':'');
+  updateDraftHint();
+}
+function draftHint(keys,code,cover){
+  var sites=keys.filter(function(k){return ['toutiao','baijiahao','xiaoheihe'].includes(k)&&deliveryFor(k)==='draft';});
+  var tips=[];
+  if(code&&sites.length)tips.push(sites.map(function(k){return pBy(k).name;}).join('、')+'存稿时将代码块转成高清图，无法直接复制代码');
+  if(cover&&sites.includes('xiaoheihe'))tips.push('小黑盒默认将封面放在正文首图');
+  return tips.join('。');
+}
+function updateDraftHint(){
+  var el=$('wbDraftHint');
+  if(!el||!wbDraft)return;
+  el.textContent=draftHint(selectedOrderedKeys(wbSelected),/^\s*[\x60~]{3}/m.test(wbDraft.raw||''),wbDraft.coverFile);
+  el.hidden=!el.textContent;
 }
 // 七个常用文章渠道默认先存草稿。是否允许发布仍由独立的开关和二次确认决定。
 var draftDefaults=['wechat','zhihu','toutiao','baijiahao','smzdm','xiaoheihe','yidian'];
@@ -2599,6 +2613,7 @@ function updatePushButtons(){
     btn.disabled=!!(isPushing||conn.busy||!ks.length);
     btn.textContent=(isPushing||conn.busy)?'正在处理…':summary.label;
     $('wbDeliveryNote').textContent=summary.note;
+    updateDraftHint();
   }
   if($('wbPublish'))$('wbPublish').classList.toggle('hidden',!ks.some(pubReady));
   if($('allDraft'))$('allDraft').disabled=!ks.some(function(k){return pBy(k).kind==='article'&&deliveryFor(k)!=='draft';})||isPushing;
@@ -2761,6 +2776,7 @@ function viewWorkbench(){
         '</div>'+
       '</div>'+
       '<div class="wb-foot compose-foot">'+
+        '<div id="wbDraftHint" hidden style="font-size:12px;color:var(--warn);margin-bottom:6px"></div>'+
         '<div class="delivery-meta"><span id="wbStats">0 字</span><span id="wbDeliveryNote"></span></div>'+
         '<div class="row">'+
           '<button class="btn sm" data-act="wb-save-doc">'+(wbDraft.docId?'更新原稿':'保存到稿件库')+'</button>'+
@@ -4311,6 +4327,7 @@ document.addEventListener('click',async function(e){
           pc2.querySelector('.r-body').value=results[k].source;
           pc2.querySelector('.htmlview').innerHTML=richHtmlFor(k);
           pc2.querySelector('.r-count').textContent=results[k].body.length;
+          pc2.querySelector('.draft-hint').textContent=draftHint([k],/<pre\b/i.test(richHtmlFor(k)),draft.coverFile);
         }
         toast('已还原 '+pBy(k).name+' 的原始带图富文本排版');
       }
@@ -4781,7 +4798,7 @@ function paintModal(){
           '<span style="margin-left:auto;font-weight:400;color:var(--mute);font-size:10.5px">'+(isRich?'富文本':isMd?'Markdown':'纯文本')+' · <span class="r-count">'+r.body.length+'</span> 字'+(isRich?' · '+esc(FMT.getTheme(themeKey()).name):'')+'</span></div>'+
           '<div class="res-body"><input class="inp r-title" value="'+esc(r.title)+'"><textarea class="ta r-body'+(isRich?' hidden':'')+'" spellcheck="false">'+esc(isRich?r.source:r.body)+'</textarea>'+
           (isRich?'<div class="htmlview"></div>':'')+
-          '<div class="res-foot"><span class="w">'+esc(r.warns.join(' · '))+'</span></div>'+
+          '<div class="res-foot"><span class="w">'+esc(r.warns.join(' · '))+'</span> <span class="w draft-hint">'+esc(draftHint([k],/<pre\b/i.test(richHtmlFor(k)),draft.coverFile))+'</span></div>'+
           '<div class="row" style="margin-top:8px"><button class="btn sm" data-act="rcopy" data-k="'+k+'">'+(isRich?'复制带排版':isMd?'复制 Markdown':'复制')+'</button>'+
           (isRich?'<button class="btn sm" data-act="rpreview" data-k="'+k+'">编辑 Markdown</button><button class="btn sm" data-act="rreset" data-k="'+k+'">还原排版</button>':'')+
           '<button class="btn sm" data-act="ropen" data-k="'+k+'">打开发布页</button><button class="btn sm primary" data-act="rpush" data-k="'+k+'">'+(deliveryFor(k)==='draft'?'推送并存草稿':'仅填入')+'</button>'+
@@ -4797,6 +4814,7 @@ function paintModal(){
         if(platform.format==='rich')FMT.editRichResult(results[k],this.value,platform,state.settings);
         else results[k].body=this.value;
         card.querySelector('.r-count').textContent=results[k].body.length;
+        card.querySelector('.draft-hint').textContent=draftHint([k],/<pre\b/i.test(richHtmlFor(k)),draft.coverFile);
       };
     });
   }

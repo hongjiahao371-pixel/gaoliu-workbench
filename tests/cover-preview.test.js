@@ -73,6 +73,73 @@ test('头条已有平台默认图也不能声明指定封面生效',async()=>{
   assert.equal((await simulate('toutiao','auto')).ok,false);
 });
 
+test('头条等待延迟三图稳定，上传后再次核对，不把回退成三图判作成功',async()=>{
+  for(const revert of [true,false]){
+    let time=0,clickedAt=null,uploads=0;
+    const cdp={
+      async evaluate(page,expr){
+        if(expr.includes('function openToutiaoCover')){
+          assert.ok(time>=7500);
+          return {ok:true,drawer:true};
+        }
+        if(expr.includes('function acceptToutiaoCover')){
+          if(clickedAt===null){clickedAt=time;return {clicked:true};}
+          return {done:true};
+        }
+        assert.match(expr,/function inspectCover/);
+        const single=clickedAt!==null&&(!revert||time-clickedAt<1600);
+        const pics=single?['new']:time<5000?['a']:['a','b','c'];
+        return {path:'/editor',doc:1,sources:pics,visible:pics};
+      },
+      async setFileInputFiles(){uploads++;return {ok:true};}
+    };
+    const ctx={rules:{},cdp,ensureCompatibleCover:async(_,file)=>file,sleep:async ms=>{time+=ms;}};
+    vm.runInNewContext(upload,ctx);
+    const r=await ctx.uploadCoverForPlatform({},'toutiao',{filePath:'test.png'},{},()=>{},1);
+    assert.equal(r.ok,!revert);
+    assert.equal(uploads,1);
+  }
+});
+
+test('头条只在同一空白草稿中切换单图并替换自动封面，侧栏须有预览且只能确认一次',async()=>{
+  const start=upload.indexOf('async function openToutiaoCover(');
+  const code=upload.slice(start,upload.indexOf('    const prep =',start));
+  const events=[];
+  const shown={offsetWidth:50,offsetHeight:20};
+  let checked=false, opened=false, active=false, ready=false, count=3;
+  const label={...shown,textContent:'单图',innerText:'单图',
+    closest:()=>({querySelector:()=>checked}),click:()=>{events.push('single');checked=true;count=1;}};
+  const trigger={textContent:'替换',hasAttribute:()=>false,closest:()=>null,querySelector:()=>null,
+    scrollIntoView(){},click:()=>{events.push('replace');opened=true;}};
+  const root={isConnected:true,querySelector:s=>s==='img',
+    querySelectorAll:s=>s.includes('radio')?[label]:s.includes('replace')?[trigger]:Array(count)};
+  const tab={...shown,textContent:'上传图片',classList:{contains:()=>active},click:()=>{events.push('upload');active=true;}};
+  const button={...shown,textContent:'确定',innerText:'确定',closest:()=>null,
+    click:()=>{events.push('confirm');opened=false;}};
+  const panel={...shown,contains:()=>true,querySelector:()=>tab,
+    querySelectorAll:s=>s==='img'?[{...shown,complete:true,naturalWidth:ready?1440:0}]:[button]};
+  const document={
+    querySelector:s=>s==='.article-cover'?root:shown,
+    querySelectorAll:s=>s==='.mp-ic-img-drawer'?(opened?[panel]:[]):s.includes('tabs-header')?[tab]:
+      s==='.article-cover'?[root]:s==='file'?[shown]:[]
+  };
+  const ctx={document,location:new URL('https://mp.toutiao.com/profile_v4/graphic/publish'),performance:{timeOrigin:1},setTimeout:fn=>fn()};
+  vm.runInNewContext(code,ctx);
+  assert.equal((await ctx.openToutiaoCover(2,true,'file')).ok,false);
+  assert.equal((await ctx.openToutiaoCover(1,false,'file')).autoFilled,true);
+  assert.deepEqual(events,[]);
+  assert.equal((await ctx.openToutiaoCover(1,true,'file')).drawer,true);
+  assert.deepEqual(events,['single','replace','upload']);
+  assert.equal(ctx.acceptToutiaoCover(1,false).clicked,undefined);
+  ready=true;
+  button.textContent='确定并发布';
+  assert.equal(ctx.acceptToutiaoCover(1,false).clicked,undefined);
+  button.textContent='确定';
+  assert.equal(ctx.acceptToutiaoCover(1,false).clicked,true);
+  assert.equal(ctx.acceptToutiaoCover(1,true).done,true);
+  assert.deepEqual(events,['single','replace','upload','confirm']);
+});
+
 // 值得买同时挂载隐藏裁剪框和其他图片工具。严格模拟真实的文件、选图、裁剪、回读顺序。
 async function simulateSmzdm(mode){
   const events=[];

@@ -1257,7 +1257,7 @@ async function ensureCompatibleCover(page, cov) {
 }
 
 /* 5 平台封面图自动上传适配（支持 WebP 自动转 JPG + 弹窗触发 + 防误选旧图 + 裁剪确认 + 用户自定义规则优先） */
-async function uploadCoverForPlatform(page, key, cov, rule, onStep) {
+async function uploadCoverForPlatform(page, key, cov, rule, onStep, blankCoverDoc) {
   if (!page || !cov || !cov.filePath) return { ok: false, reason: '无有效封面文件' };
   if (typeof onStep === 'function') onStep('正在上传封面图…');
   // 全平台统一把 WebP / BMP 转为高兼容 JPG（知乎/微信/百家号/头条/值得买/一点号等均可能拒收 .webp）
@@ -1339,37 +1339,107 @@ async function uploadCoverForPlatform(page, key, cov, rule, onStep) {
     return {ok:false, reason:'尚未确认' + name + '封面更新，请在编辑页核对'};
   }
 
-  // 2) 今日头条：保留已有封面，只有空的封面区才打开上传弹窗。
+  // 2) 今日头条会把刚粘贴的图片选为默认封面。只替换本次空白草稿自动生成的图。
   if (key === 'toutiao') {
     const selector = '.article-cover-images img, .article-cover img';
-    const baseline = await readPreview(selector);
+    let baseline = await readPreview(selector);
     if (!baseline) return {ok:false, reason:'无法核对原封面，请在编辑页手动选择'};
-    const prep = await cdp.evaluate(page, '(async function(){' +
-      'var radios=Array.from(document.querySelectorAll(".article-cover label.byte-radio"));' +
-      'var single=radios.find(function(el){return (el.innerText||"").trim()==="单图";});' +
-      'if(document.querySelector(".article-cover-images img, .article-cover img")) return {ok:true,autoFilled:true};' +
-      'var trigger=document.querySelector(".article-cover-add");' +
-      'if(single){' +
-        'single.click();await new Promise(function(r){setTimeout(r,260);});' +
-        'trigger=document.querySelector(".article-cover-add");' +
-      '}' +
-      'if(!trigger){' +
-        'var autoCov=document.querySelector(".article-cover-images img, .article-cover img");' +
-        'if(autoCov && autoCov.src) return {ok:true,autoFilled:true};' +
-        'return {ok:false,reason:"未找到头条封面添加按钮"};' +
-      '}' +
-      'trigger.click();' +
-      'await new Promise(function(r){setTimeout(r,700);});' +
-      'var upTab=Array.from(document.querySelectorAll(".byte-modal .byte-tabs-header-title, .pgc-dialog [role=tab], .upload-image-dialog [role=tab], .byte-modal span, .byte-modal div")).find(function(el){var s=(el.innerText||"").trim();var rc=el.getBoundingClientRect();return rc.width>0&&rc.height>0&&/^(上传图片|本地上传|上传本地图片)$/.test(s);});' +
-      'if(upTab){upTab.click();await new Promise(function(r){setTimeout(r,450);});}' +
-      'var hasFile=!!document.querySelector(".btn-upload-handle input[type=file], .upload-handler-drag input[type=file]");' +
-      'return {ok:true,hasFile:hasFile};' +
-      '})()', 10000).catch(function (e) { return { ok: false, reason: e.message }; });
+    const replaceDefault = !!blankCoverDoc && blankCoverDoc === baseline.doc;
+    if (replaceDefault) {
+      // 正文转存结束后，头条还会异步把单图重置为三图。等第一轮自动选图完成，
+      // 再次检查文档和封面连续稳定，避免默认图覆盖刚上传的指定图片。
+      onStep?.('等待头条完成正文选图，随后设置指定封面…');
+      let stable = 0;
+      for (let i=0;i<24;i++) {
+        await sleep(500);
+        const next = await readPreview(selector);
+        if (!next || next.doc !== blankCoverDoc || next.path !== baseline.path)
+          return {ok:false,reason:'头条页面已变化，未替换封面'};
+        stable = next.sources.length===next.visible.length && JSON.stringify(next.sources)===JSON.stringify(baseline.sources) ? stable+1 : 0;
+        baseline=next;
+        if (i>=11 && stable>=5) break;
+      }
+      if (stable<5) return {ok:false,reason:'头条仍在更新默认图片，未替换封面'};
+    }
+    const drawerFile = '.mp-ic-img-drawer .byte-tabs-content-item-active .btn-upload-handle input[type="file"][accept*="image"]';
+    async function openToutiaoCover(doc, replaceDefault, file) {
+      const wait = ms=>new Promise(r=>setTimeout(r,ms));
+      const visible = el=>el.offsetWidth && el.offsetHeight;
+      const drawers = ()=>[...document.querySelectorAll('.mp-ic-img-drawer')].filter(visible);
+      const root = document.querySelector('.article-cover');
+      const stop = reason=>({ok:false, reason});
+      if (performance.timeOrigin !== doc || location.origin !== 'https://mp.toutiao.com' ||
+          location.pathname !== '/profile_v4/graphic/publish' || !root || drawers().length ||
+          document.querySelectorAll('.article-cover').length !== 1) return stop('头条封面区域已变化');
+      const pics = ()=>root.querySelectorAll('.article-cover-images img');
+      if (!replaceDefault && root.querySelector('img')) return {ok:true,autoFilled:true};
+      const single = [...root.querySelectorAll('label.byte-radio .byte-radio-inner-text')]
+        .filter(el=>visible(el) && el.innerText.trim()==='单图' && el.textContent.trim()==='单图');
+      if (single.length !== 1) return stop('无法确认头条单图选项');
+      // 点击 label 只改变原生 radio 的 checked。站点用内层文字事件更新实际模式。
+      const selected = ()=>single[0].closest('label.byte-radio')?.querySelector('.byte-radio-inner.checked');
+      if (!selected()) single[0].click();
+      for (let i=0;i<20;i++) {
+        await wait(150);
+        if (i>=3 && selected() && pics().length<=1 && (pics().length || root.querySelector('.article-cover-add'))) break;
+      }
+      if (!root.isConnected || !selected()) return stop('头条未切换为单图');
+      let trigger = root.querySelector('.article-cover-add');
+      if (pics().length) {
+        const links = root.querySelectorAll('.article-cover-images .article-cover-img-menu a.article-cover-img-replace');
+        if (!replaceDefault || pics().length!==1 || links.length!==1) return {ok:true,autoFilled:true};
+        trigger = links[0];
+        if (trigger.textContent.trim()!=='替换' || trigger.hasAttribute('href') ||
+            trigger.closest('form,button,[contenteditable=true]') || trigger.querySelector('button,a,input')) return {ok:true,autoFilled:true};
+      }
+      if (!trigger) return stop('未找到头条封面添加按钮');
+      trigger.scrollIntoView({block:'center'});
+      trigger.click();
+      for (let i=0;i<20;i++) {
+        await wait(200);
+        const panel = drawers();
+        if (panel.length>1) return stop('头条封面面板不唯一');
+        const tabs = [...document.querySelectorAll('.mp-ic-img-drawer .byte-tabs-header-title, .byte-modal .byte-tabs-header-title, .pgc-dialog [role=tab], .upload-image-dialog [role=tab]')]
+          .filter(el=>visible(el) && /^(上传图片|本地上传|上传本地图片)$/.test(el.textContent.trim()));
+        if (tabs.length>1) return stop('头条上传入口不唯一');
+        if (!tabs.length) continue;
+        const tab=tabs[0];
+        if (panel.length && !panel[0].contains(tab)) return stop('无法核对头条封面侧栏');
+        if (!tab.classList.contains('active')) tab.click();
+        if (!panel.length) return {ok:true};
+        for (let n=0;n<18;n++) {
+          await wait(150);
+          const files=document.querySelectorAll(file);
+          if (files.length===1 && panel[0].contains(files[0]) && tab.classList.contains('active') && visible(files[0]))
+            return {ok:true,drawer:true};
+        }
+        return stop('头条封面侧栏未显示本地上传控件');
+      }
+      return stop('未找到头条封面上传入口');
+    }
+    function acceptToutiaoCover(doc, clicked) {
+      if (performance.timeOrigin!==doc || location.origin!=='https://mp.toutiao.com' ||
+          location.pathname!=='/profile_v4/graphic/publish') return {changed:true};
+      const visible = el=>el.offsetWidth && el.offsetHeight;
+      const panels = [...document.querySelectorAll('.mp-ic-img-drawer')].filter(visible);
+      if (clicked) return {done:panels.length===0 && !!document.querySelector('.article-cover-images img')};
+      if (panels.length!==1 || !panels[0].querySelector('.byte-tabs-header-title.active')?.textContent.includes('上传图片')) return {};
+      const previews=[...panels[0].querySelectorAll('img')].filter(visible);
+      if (previews.length!==1 || !previews[0].complete || !previews[0].naturalWidth) return {};
+      const controls=[...panels[0].querySelectorAll('.confirm-btns button.byte-btn-primary')].filter(visible);
+      const ok=controls[0];
+      if (controls.length!==1 || ok.disabled || ok.closest('form,[aria-disabled=true]') ||
+          ok.textContent.trim()!=='确定' || ok.innerText.trim()!=='确定') return {};
+      ok.click();
+      return {clicked:true};
+    }
+    const prep = await cdp.evaluate(page, '('+openToutiaoCover.toString()+')(...'+JSON.stringify([baseline.doc,replaceDefault,drawerFile])+')',14000)
+      .catch(e=>({ok:false,reason:e.message}));
     if (!prep || !prep.ok) return { ok: false, reason: (prep && prep.reason) || '未能打开头条封面弹窗' };
     if (prep.autoFilled) return {ok:false, reason:'头条已有默认封面，未确认选用指定图片，请手动核对'};
     let cf = null;
     for (let i = 0; i < 8; i++) {
-      cf = await cdp.setFileInputFiles(page, ['.btn-upload-handle input[type="file"]', '.upload-handler-drag input[type="file"]', '.pgc-dialog input[type="file"][accept*="image"]'], [cov.filePath], { preferLast: true });
+      cf = await cdp.setFileInputFiles(page, prep.drawer ? [drawerFile] : ['.btn-upload-handle input[type="file"]', '.upload-handler-drag input[type="file"]', '.pgc-dialog input[type="file"][accept*="image"]'], [cov.filePath], { preferLast: true });
       if (cf && cf.ok) break;
       await sleep(350);
     }
@@ -1380,7 +1450,9 @@ async function uploadCoverForPlatform(page, key, cov, rule, onStep) {
     let clickedOk = false;
     for (let step = 0; step < 22; step++) {
       await sleep(600);
-      const st = await cdp.evaluate(page, '(function(didOk){' +
+      const st = prep.drawer
+        ? await cdp.evaluate(page, '('+acceptToutiaoCover.toString()+')('+baseline.doc+','+clickedOk+')',4000)
+        : await cdp.evaluate(page, '(function(didOk){' +
         'var btns=Array.from(document.querySelectorAll(".upload-image-dialog button, .pgc-dialog:has(input[type=file]) button, .byte-modal:has(.btn-upload-handle,.upload-handler-drag,[class*=crop]) button, .arco-modal:has([class*=crop]) button"));' +
         'var okBtn=btns.find(function(b){var t=(b.innerText||"").replace(/\\s+/g,"").trim();var r=b.getBoundingClientRect();return r.width>0&&r.height>0&&!b.disabled&&!/disabled/.test(b.className||"")&&/^(确定|确认|完成|使用)(\\(\\d+\\))?$/.test(t);});' +
         'if(okBtn && !didOk){okBtn.click();return {clicked:true};}' +
@@ -1390,7 +1462,12 @@ async function uploadCoverForPlatform(page, key, cov, rule, onStep) {
         'return {waiting:true,hasImg:!!(covImg&&covImg.src),hasModal:!!modal};' +
         '})(' + JSON.stringify(clickedOk) + ')', 4000).catch(function () { return {}; });
       if (st && st.clicked) clickedOk = true;
-      if (st && st.done) return confirmPreview(selector,baseline,'今日头条');
+      if (st && st.done) {
+        const updated = await confirmPreview(selector,baseline,'今日头条');
+        if (!prep.drawer || !updated.ok) return updated;
+        await sleep(2000);
+        return confirmPreview(selector,baseline,'今日头条');
+      }
     }
     return {ok:false, reason:'尚未确认头条封面，请核对上传弹窗和预览'};
   }
@@ -1994,7 +2071,7 @@ async function confirmEditorDraft(task, page, rule, baseline, onStep) {
 
 // 小黑盒保存后跳到草稿箱，原编辑器被销毁。在独立列表中只点一次本次稿件的
 // 标题，等待编辑器重新加载并核对正文和图片。原草稿箱保留供用户手动处理。
-async function confirmHeyboxList(task, page, listing, check, onStep, rule) {
+async function confirmHeyboxList(task, page, listing, check, onStep, rule, delivered = task) {
   const url = 'https://creator.xiaoheihe.cn/creator/drafts';
   if (task.platform !== 'xiaoheihe' || task.delivery !== 'draft' || !task.title?.trim() ||
       listing.id !== page.id || listing.url !== url || !check?.verified ||
@@ -2033,7 +2110,7 @@ async function confirmHeyboxList(task, page, listing, check, onStep, rule) {
   }
   const read = async (pg, open=false) => pg?.url === url && await cdp.evaluate(pg,
     '('+inspect.toString()+')(...'+JSON.stringify([url,task.title.trim(),open])+')',3000) === true;
-  const count = task.rich ? (task.bodyHtml?.match(/<img\b/gi)||[]).length : 0;
+  const count = delivered.rich ? (delivered.bodyHtml?.match(/<img\b/gi)||[]).length : 0;
   const editor = /^https:\/\/creator\.xiaoheihe\.cn\/creator\/editor\/edit\/article\/\d+\/?$/;
   const unread = {ok:false,reason:'已在小黑盒草稿箱找到本次标题，但未能回读完整图文。若编辑页空白请勿保存或重推'};
   let id, clicked=false, href, verified=false;
@@ -2063,7 +2140,7 @@ async function confirmHeyboxList(task, page, listing, check, onStep, rule) {
       href = copy.url;
       const ready = '('+images.toString()+')(...'+JSON.stringify([href,count])+')';
       if (!await cdp.evaluate(copy,ready,3500)) continue;
-      const proof = await cdp.evaluate(copy,PF.readbackExpr(task,rule),7000);
+      const proof = await cdp.evaluate(copy,PF.readbackExpr(delivered,rule),7000);
       if (!proof?.verified || !await cdp.evaluate(copy,ready,3500)) continue;
       const last = await findDraftTab(task);
       if (last?.id !== listing.id || last.url !== url) break;
@@ -2084,7 +2161,7 @@ async function confirmHeyboxList(task, page, listing, check, onStep, rule) {
   return clicked ? unread : pending;
 }
 
-async function savePlatformDraft(task, page, rule, baseline, onStep) {
+async function savePlatformDraft(task, page, rule, baseline, onStep, delivered = task) {
   const { draftExpr } = require('./drafts');
   const current = async () => {
     const target = await findDraftTab(task);
@@ -2092,10 +2169,24 @@ async function savePlatformDraft(task, page, rule, baseline, onStep) {
     return target;
   };
   onStep('核对本次稿件与平台保存状态…');
-  const check = await cdp.evaluate(await current(), PF.readbackExpr(task,rule), 12000);
+  const check = await cdp.evaluate(await current(), PF.readbackExpr(delivered,rule), 12000);
   if (check?.verified !== true) return {ok:false,reason:(check?.reason || '正文或标题回读异常') + '。请在原页面核对后手动保存'};
   // 点击与查询严格分离。未收到回执时只读查询，不能重复点击。
   let result = await cdp.evaluate(await current(),draftExpr(task.platform,'save',baseline),6500);
+  // 只有明确尚未点击的编辑缓存忙碌状态才能继续。保留同一个页面会话，不重置已点击标志。
+  if (task.platform === 'baijiahao' && result?.awaitingIdle && result.clicked === false) {
+    onStep('等待百家号编辑缓存保存完成，再存入作品管理…');
+    for (let i=0; i<24; i++) {
+      await sleep(500);
+      result = await cdp.evaluate(await current(),draftExpr(task.platform,'check',baseline),4000);
+      if (result?.state !== 'waiting' || result.clicked !== false) break;
+      if (result.awaitingIdle) continue;
+      const fresh = await cdp.evaluate(await current(),PF.readbackExpr(delivered,rule),12000);
+      if (!fresh?.verified) return {ok:false,reason:'百家号等待期间稿件已变化，未点击存草稿'};
+      result = await cdp.evaluate(await current(),draftExpr(task.platform,'save',baseline),6500);
+      if (!result?.awaitingIdle || result.clicked !== false) break;
+    }
+  }
   if (result?.state === 'waiting') onStep(result.clicked ? '已点存草稿，正在等待保存回执…' : '正在等待平台自动保存…');
   // 知乎写入后往往先分配文章地址，封面和自动保存会晚于正文。延长只读观察，不再次点击。
   const zhihu = task.platform === 'zhihu';
@@ -2103,7 +2194,7 @@ async function savePlatformDraft(task, page, rule, baseline, onStep) {
     await sleep(zhihu && n >= 10 ? 1100 : 550);
     const target = await current();
     if (task.platform === 'xiaoheihe' && result.clicked && target.url !== page.url) {
-      const listed = await confirmHeyboxList(task,page,target,check,onStep,rule);
+      const listed = await confirmHeyboxList(task,page,target,check,onStep,rule,delivered);
       if (listed) return listed;
     }
     result = await cdp.evaluate(target,draftExpr(task.platform,'check',baseline),4000);
@@ -2124,7 +2215,7 @@ async function savePlatformDraft(task, page, rule, baseline, onStep) {
     }
   }
   if (result?.state === 'saved') {
-    const final = await cdp.evaluate(await current(), PF.readbackExpr(task,rule), 12000);
+    const final = await cdp.evaluate(await current(), PF.readbackExpr(delivered,rule), 12000);
     if (final?.verified !== true) return {ok:false,reason:'平台返回保存提示，但最终稿件未能核对。请到草稿箱检查标题和正文'};
     return {ok:true,layoutWarning:final.layoutWarning,detail:result.reason || '平台已确认存稿，请手动发布'};
   }
@@ -2195,6 +2286,21 @@ async function fillOne(task, opts) {
       tag.replace(/\ssrc\s*=\s*(["'])(.*?)\1/i, (_, q, value) => ' src="' + value.replace(/"/g, '&quot;') + '"'));
     if (normalized !== task.bodyHtml) fillTask = { ...task, bodyHtml:normalized };
   }
+  let firstCover = false;
+  if (drafting && task.platform === 'xiaoheihe' && task.coverFile && fillTask.rich && fillTask.bodyHtml && !rules.xiaoheihe?.coverInput) {
+    const cov = IMP.resolveCoverFile(DATA,task.coverFile);
+    if (!cov) return {ok:false,reason:'小黑盒首图封面文件缺失，未写入'};
+    const url = '/api/cover/' + encodeURIComponent(task.coverFile);
+    // 旧稿封面可能引用媒体库。若首图已是同一文件，不重复插入。
+    const first = /<pre\b|<img\b[^>]*\ssrc="([^"]+)"/i.exec(fillTask.bodyHtml)?.[1];
+    const sameMedia = first === '/api/media/' + task.coverFile && IMP.resolveMediaFile(DATA,task.coverFile)?.filePath === cov.filePath;
+    if (first !== url && !sameMedia) {
+      const cover = '<section style="margin:0 0 16px"><img src="' + url + '" style="display:block;width:100%;height:auto"></section>';
+      fillTask = {...fillTask,bodyHtml:cover + fillTask.bodyHtml};
+    }
+    firstCover = true;
+    extraDetail.push('小黑盒使用正文首图作为封面，未设置独立封面');
+  }
   if (fillTask.rich && fillTask.bodyHtml && /src="https?:\/\//i.test(fillTask.bodyHtml)) {
     onStep('正在本地化正文外链配图…');
     try {
@@ -2246,7 +2352,16 @@ async function fillOne(task, opts) {
       extraDetail.push('正文配图：已分片传入 ' + stg.staged + '/' + stg.total + ' 张（随富文本粘贴由平台自动转存）');
     }
   }
-  let session;
+  const visualDraft = drafting && task.rich && ['toutiao','baijiahao','xiaoheihe'].includes(task.platform);
+  if (visualDraft && /<pre\b/i.test(fillTask.bodyHtml)) {
+    onStep('正在生成高清代码图，图片中的代码无法直接复制…');
+    const cards = await cdp.evaluate(page,PF.codeCardsExpr(fillTask.bodyHtml,crypto.randomUUID()),15000).catch(()=>null);
+    if (!cards?.count || !cards.html || /<pre\b/i.test(cards.html))
+      return {ok:false,reason:(cards?.error || '无法完整生成代码图') + '，未写入'};
+    fillTask = {...fillTask,bodyHtml:cards.html,verifyCards:true};
+    extraDetail.push(cards.blocks + ' 个代码块转为 ' + cards.count + ' 张高清图，代码无法直接复制');
+  }
+  let session, blankCoverDoc;
   try {
     if (drafting && page.url.startsWith('https:') && await cdp.activate(page.id) === false)
       return {ok:false,reason:'上传后未能切回本次草稿页，未写入'};
@@ -2261,6 +2376,10 @@ async function fillOne(task, opts) {
       if (!sameDraftPlatform(current,task.platform)) return {ok:false,reason:'目标页面已切换，未写入'};
       const safe = await cdp.evaluate(page, require('./draft_guard').guardExpr(task,rule),5000);
       if (!safe?.empty) return {ok:false,reason:safe?.reason || '不能确认空白稿件，未写入'};
+      if (task.platform === 'toutiao' && task.coverFile && page.url.startsWith('https://mp.toutiao.com/')) {
+        blankCoverDoc = await cdp.evaluate(page,
+          'location.origin==="https://mp.toutiao.com" && location.pathname==="/profile_v4/graphic/publish" && !document.querySelector(".article-cover img") && performance.timeOrigin',3000);
+      }
       session = await cdp.evaluate(page, require('./drafts').draftExpr(task.platform,'baseline'),5000);
       if (session?.state !== 'ready') return {ok:false,reason:session?.reason || '无法识别平台保存状态，未写入'};
       // 首次输入就可能触发平台自动保存。中断时禁止后台再次写入同一篇。
@@ -2307,12 +2426,12 @@ async function fillOne(task, opts) {
       if (expected.length) detail.push('微信编辑器已核对 ' + state.images + ' 张配图');
     }
     let filled = r.filled || 0;
-    let coverPending = !!task.coverFile;
-    if (task.coverFile) {
+    let coverPending = !!task.coverFile && !firstCover;
+    if (coverPending) {
       const cov = IMP.resolveCoverFile(DATA, task.coverFile) || IMP.resolveMediaFile(DATA, task.coverFile);
       if (cov) {
         try {
-          const cf = await uploadCoverForPlatform(page, task.platform, cov, rule, onStep);
+          const cf = await uploadCoverForPlatform(page, task.platform, cov, rule, onStep, blankCoverDoc);
           if (cf && cf.ok) {
             coverPending = false;
             filled++;
@@ -2329,7 +2448,7 @@ async function fillOne(task, opts) {
     }
     if (drafting) {
       task.filledAt = Date.now();
-      const saved = await savePlatformDraft(task,page,rule,session,onStep);
+      const saved = await savePlatformDraft(task,page,rule,session,onStep,visualDraft ? fillTask : task);
       if (!saved.ok) return {ok:false,filled,reason:[saved.reason,...detail].join('；')};
       const checks = [saved.layoutWarning && '排版', coverPending && '封面'].filter(Boolean);
       const warning = checks.length ? checks.join('和') + '待核对' + (saved.layoutWarning ? '，' + saved.layoutWarning : '') : '';
@@ -2974,7 +3093,7 @@ const server = http.createServer(async function (req, res) {
       const activeJob = Array.from(pushJobs.values()).find(job => job.status === 'running');
       return reply({
         activeJob,
-        ok: true, service: true, version:'2.5.7', tasksRevision, busy:fillBusy, browser: alive, browserName: browserName, tabs: tabs,
+        ok: true, service: true, version:'2.5.8', tasksRevision, busy:fillBusy, browser: alive, browserName: browserName, tabs: tabs,
         dockerMode: DOCKER_MODE, vncPort: VNC_PORT, authEnabled: auth.enabled,
         vncProtected: !!VNC_PORT && auth.enabled,
         backupCount: bks.length, lastBackupAt: bks.length ? bks[0].mtime : 0,
