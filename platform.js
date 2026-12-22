@@ -508,7 +508,9 @@ function inspectContent(root, expected, platform, isHint, decoded) {
     }
     const start = text.length;
     const block = /^(P|DIV|SECTION|ARTICLE|BR|LI|TR|TD|TH|H[1-6]|BLOCKQUOTE|PRE|FIGCAPTION)$/.test(tag);
-    if (block) breaks.add(start);
+    // 代码内换行已逐行检查，微信保存后可能把 br 转回换行符。
+    const paragraphBreak = block && !(platform === 'wechat' && tag === 'BR' && el.closest('pre'));
+    if (paragraphBreak) breaks.add(start);
     if (tag === 'LI') blocks.list++;
     if (tag === 'BLOCKQUOTE') blocks.quote++;
     if (tag === 'TABLE') blocks.table++;
@@ -517,7 +519,14 @@ function inspectContent(root, expected, platform, isHint, decoded) {
     if (tag === 'PRE' && !caption && !el.parentElement?.closest('pre')) {
       codeStarts.push(start);
       blocks.code++;
-      code.push(el.textContent.replace(/\r\n?/g, '\n').replace(/\n+$/, ''));
+      let value = el.textContent;
+      if (platform === 'wechat') {
+        // 微信用硬换行和不换行空格存储代码。只做一对一转换，不能合并空白。
+        const copy = el.cloneNode(true);
+        for (const br of copy.querySelectorAll('br')) br.replaceWith('\n');
+        value = copy.textContent.replace(/\xa0/g, ' ');
+      }
+      code.push(value.replace(/\r\n?/g, '\n').replace(/\n+$/, ''));
     }
     const heading = /^H[1-6]$/.test(tag) || el.getAttribute('role') === 'heading';
     // Chromium 原生插入会省去与表头默认字重相同的声明。回读按实际显示字重核对。
@@ -542,7 +551,7 @@ function inspectContent(root, expected, platform, isHint, decoded) {
       if (heading) headings.push([start, text.length]);
       if (heavy && !heading && !inHeading && !inBold) bold.push([start, text.length]);
     }
-    if (block) breaks.add(text.length);
+    if (paragraphBreak) breaks.add(text.length);
   }
   for (const node of root.childNodes) visit(node, false, false, {}, false);
   breaks.delete(0);
@@ -734,7 +743,26 @@ async function fillInEditor(T, R, locate, inspect, checkDraft, isHint) {
   if (T.rich) {
     const template = document.createElement('template');
     template.innerHTML = T.html;
-    src = inspect(template.content, true);
+    src = inspect(template.content, true, T.platform);
+    if (!T.checkOnly && T.platform === 'wechat' && src.code.length) {
+      // 微信粘贴时会把 pre 内的原始换行压成空格。只改剪贴板副本，
+      // 保留代码里的着色标签和文字，用未经转换的原稿逐行核对。
+      for (const pre of template.content.querySelectorAll('pre')) {
+        const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
+        const nodes = [];
+        while (walker.nextNode()) nodes.push(walker.currentNode);
+        for (const node of nodes) {
+          if (!/[\n ]/.test(node.data)) continue;
+          const fragment = document.createDocumentFragment();
+          node.data.split('\n').forEach((line, i) => {
+            if (i) fragment.append(document.createElement('br'));
+            fragment.append(line.replace(/^ +| {2,}| +$/g, spaces => '\xa0'.repeat(spaces.length)));
+          });
+          node.replaceWith(fragment);
+        }
+      }
+      T.html = template.innerHTML;
+    }
     if (!T.checkOnly && paragraphCode && src.code.length) {
       for (const pre of template.content.querySelectorAll('pre')) {
         if (pre.children.length || pre.textContent.includes('\t')) continue;

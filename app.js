@@ -1560,7 +1560,8 @@ async function uploadCoverForPlatform(page, key, cov, rule, onStep) {
                 'var dlgs=Array.from(document.querySelectorAll(".weui-desktop-dialog")).filter(function(d){var r=d.getBoundingClientRect();return r.width>200&&r.height>150;});' +
                 'var dlg=dlgs[dlgs.length-1]||null;' +
                 'if(!dlg){' +
-                ' return {closed:true, covChanged:!!(curCovBg&&curCovBg!==prevCovBg), hasCov:curCovBg.indexOf("url(")>=0};' +
+                // 空封面的样式也是 url("")。仅接受可见、已换成远端图片的预览。
+                ' return {closed:true, covChanged:curCovBg!==prevCovBg, hasCov:!!(prev&&prev.offsetWidth&&prev.offsetHeight&&/^url\\("?https?:\\/\\//i.test(curCovBg))};' +
                 '}' +
                 'if(confirmed||dlgs.length!==1)return {waiting:true};' +
                 'var btns=Array.from(dlg.querySelectorAll("button, a.weui-desktop-btn")).filter(function(b){var r=b.getBoundingClientRect();return r.width>0&&r.height>0;});' +
@@ -2273,12 +2274,13 @@ async function fillOne(task, opts) {
       draftTabs.set(task.id,{task,id:page.id});
       if (draftTabs.size > 300) draftTabs.delete(draftTabs.keys().next().value);
     }
-    onStep('正在写入标题与排版正文…');
+    onStep(task.platform === 'wechat' ? '正在写入并核对公众号正文，通过后填写标题…' : '正在写入标题与排版正文…');
     const r = await cdp.evaluate(page, PF.fillExpr(fillTask, rule), 90000);
     if (!r) return { ok: false, reason: '页面没有返回结果，请核对编辑页' };
     if (r.reason) {
       const reason = r.wechatBlocked ? r.reason : '排版核对未通过：' + r.reason + '。请到平台编辑页核对，未执行发布';
-      return { ok:false, reason:[reason,...extraDetail].join('；') };
+      const coverSkipped = task.platform === 'wechat' && task.coverFile ? '封面尚未上传' : '';
+      return { ok:false, reason:[reason,coverSkipped,...extraDetail].filter(Boolean).join('；') };
     }
     const detail = (Array.isArray(r.detail) ? r.detail.slice() : []).concat(extraDetail);
     if (!r.bodyWritten || (!r.titleWritten && task.title && (PF.pBy(task.platform) || {}).kind === 'article')) {
@@ -2972,7 +2974,7 @@ const server = http.createServer(async function (req, res) {
       const activeJob = Array.from(pushJobs.values()).find(job => job.status === 'running');
       return reply({
         activeJob,
-        ok: true, service: true, version:'2.5.6', tasksRevision, busy:fillBusy, browser: alive, browserName: browserName, tabs: tabs,
+        ok: true, service: true, version:'2.5.7', tasksRevision, busy:fillBusy, browser: alive, browserName: browserName, tabs: tabs,
         dockerMode: DOCKER_MODE, vncPort: VNC_PORT, authEnabled: auth.enabled,
         vncProtected: !!VNC_PORT && auth.enabled,
         backupCount: bks.length, lastBackupAt: bks.length ? bks[0].mtime : 0,

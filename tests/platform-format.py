@@ -159,6 +159,32 @@ def run():
         slow_wechat("公众号正文缺字不写标题","el.querySelector('p').remove();","不一致")
         slow_wechat("公众号排版被清空不写标题","el.querySelectorAll('[style]').forEach(e=>e.removeAttribute('style'));","内联排版")
         slow_wechat("公众号等待中保护手改标题",expected="标题",manual=True)
+        # 微信会把粘贴的 pre 中的文本换行转换成空格，把部分空格转成 NBSP。
+        # 组织成 14 行，包含空行、单行嵌套标记、注释及原有硬换行。
+        wx_code = {**wx, "bodyHtml":'<p>起始</p><pre style="white-space:pre-wrap">'
+                   'services:\n  app:\n    <span>image: demo</span>\n\n    ports:<br>'
+                   '      - 8080:80   # 端口\n' + '    - &lt;x&gt;\n'*7 +
+                   'done</pre><p>末段</p>'}
+        wx_paste = accept + r"""
+            const pre=el.querySelector('pre');
+            pre.innerHTML=pre.innerHTML.replace(/\n/g,' ').replace(/  /g,' &nbsp;');
+        """
+        def code_check(name,change="",expected=""):
+            check(name,wx_paste+change,task=wx_code,html=wx_page,selectors=wx_rules,
+                  paste_count=1,expected=expected)
+            assert page.input_value("#title")==("" if expected else wx_code["title"])
+        code_check("公众号代码硬换行保留缩进并写入标题")
+        assert page.locator("pre br").count()==13
+        assert page.locator("pre span").inner_text()=="image: demo"
+        code_read = node("console.log(JSON.stringify(P.readbackExpr(input,P.pBy('wechat'))))",wx_code)
+        assert page.evaluate(code_read)["verified"]
+        page.evaluate(r"""() => document.querySelectorAll('pre br').forEach(b=>b.replaceWith('\n'))""")
+        assert page.evaluate(code_read)["verified"]
+        page.evaluate(r"""() => {const p=document.querySelector('pre');p.textContent=p.textContent.replace(/\n/g,' ')}""")
+        assert "代码块" in page.evaluate(code_read)["reason"]
+        code_check("公众号代码换行丢失仍拦截", "pre.querySelectorAll('br').forEach(b=>b.replaceWith(' '))", "代码块")
+        code_check("公众号代码少一个缩进仍拦截","pre.innerHTML=pre.innerHTML.replace('&nbsp;','')","代码块")
+        code_check("公众号代码空行丢失仍拦截","pre.querySelector('br+br').remove()","代码块")
         check("微信内容结构检测阻止粘贴时不自动点击，不误报样式丢失","""
             event.preventDefault();
             const dialog = document.createElement('div');

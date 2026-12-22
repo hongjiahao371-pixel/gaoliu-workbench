@@ -89,7 +89,7 @@ test('公众号选择唯一同名封面，不猜测首图，预览未更新时�
   const filePath = path.join(f.dir, 'cover.png');
   fs.writeFileSync(filePath,png);
   const cdp = vm.runInContext('cdp', f.context);
-  for (const scenario of ['wrong','duplicate','changed','unchanged','sticky','ok']) {
+  for (const scenario of ['wrong','duplicate','changed','unchanged','sticky','empty','blob','hidden','ok']) {
     const clicks = [];
     let phase = 'closed', items = [], backgroundImage = 'url(old)';
     function item(name) {
@@ -114,12 +114,13 @@ test('公众号选择唯一同名封面，不猜测首图，预览未更新时�
         return [{innerText:next?'下一步':'确认',getBoundingClientRect:rect,click(){
           clicks.push(next?'next':'confirm');
           phase=next||scenario==='sticky'?'crop':'closed';
-          if (!next && scenario!=='unchanged') backgroundImage='url(new)';
+          if (!next && scenario!=='unchanged') backgroundImage=
+            scenario==='empty' ? 'url("")' : scenario==='blob' ? 'url("blob:temporary")' : 'url("https://cdn.example/new.jpg")';
         }}];
       }
     };
     const document = {
-      querySelector:()=>({style:{backgroundImage}}),
+      querySelector:()=>({style:{backgroundImage},offsetWidth:scenario==='hidden'?0:235,offsetHeight:100}),
       querySelectorAll:s=>s==='.weui-desktop-dialog' && phase!=='closed' ? [dialog] : []
     };
     cdp.evaluate = async (_,expr) => {
@@ -139,7 +140,7 @@ test('公众号选择唯一同名封面，不猜测首图，预览未更新时�
     assert.ok(!clicks.some(c=>c.startsWith('old-')));
     if(['wrong','duplicate'].includes(scenario)) assert.deepEqual(clicks,[]);
     if(scenario==='changed') assert.equal(clicks.length,1);
-    if(['unchanged','sticky','ok'].includes(scenario)) assert.deepEqual(clicks.slice(1),['next','confirm']);
+    if(['unchanged','sticky','empty','blob','hidden','ok'].includes(scenario)) assert.deepEqual(clicks.slice(1),['next','confirm']);
   }
 });
 
@@ -214,6 +215,15 @@ test('历史微信稿在推送副本中兼容渐变，区分图床成功和编�
   assert.match(r.reason,/内容结构检测.*图床 1\/1/);
   assert.doesNotMatch(r.reason,/排版核对未通过/);
   assert.equal(f.task.bodyHtml,original);
+  assert.equal(f.calls.fill,1);
+});
+
+test('公众号正文未通过时区分配图与封面，不误报封面已上传', async t => {
+  const f = fixture(t, {onFill:() => ({reason:'公众号正文未通过核对，未填写标题。代码块内容或缩进已变化'})});
+  f.task.coverFile = 'test.png';
+  const r = await f.fill();
+  assert.equal(r.ok,false);
+  assert.match(r.reason,/未填写标题.*封面尚未上传.*微信配图.*图床 1\/1/);
   assert.equal(f.calls.fill,1);
 });
 
