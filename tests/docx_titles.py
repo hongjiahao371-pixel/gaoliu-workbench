@@ -201,6 +201,71 @@ def run(page, tmp):
     check(d, '', '保留正文。', slots[0], images=1, failed=1)
     check(d, '', '保留正文。', failed=2, omit_media=True)
 
+    # 普通段落即使以工具名开头也不应被并入粘贴的终端命令。
+    d = Document()
+    d.add_heading('家庭服务器指南',level=0)
+    prose = ['Docker 是一种容器技术，适合在 NAS 上运行。', 'Python 是我最常用的工具。',
+             'docker 是一个工具', 'Python 3.12 支持这些功能。']
+    for line in prose:
+        d.add_paragraph(line)
+    commands = ['docker compose up -d','git status','python3 脚本.py','echo 你好']
+    for command in commands:
+        d.add_paragraph(command)
+    d.add_paragraph('Git 管理这个项目的代码。')
+    body = check(d,'家庭服务器指南',*prose,'```bash\n'+'\n'.join(commands)+'\n```','Git 管理这个项目的代码。',source='style')
+    assert body.startswith(prose[0]) and body.count('```')==2, body
+    assert page.evaluate('raw=>FMT.parseMarkdown(raw).map(b=>b.type)',body)==['p']*len(prose)+['code','p']
+
+    # Word 内置列表和继承样式共用同一编号。段落显式 numId=0 关闭继承。
+    d=Document()
+    custom=d.styles.add_style('安装流程', WD_STYLE_TYPE.PARAGRAPH)
+    custom.base_style=d.styles['List Number']
+    d.add_paragraph('安装应用',style='List Number')
+    d.add_paragraph('上传文件',style=custom).runs[0].bold=True
+    d.add_picture(BytesIO(picture))
+    d.add_paragraph('检查任务',style='List Number')
+    pp=d.add_paragraph('这是说明。',style=custom)._p.get_or_add_pPr()
+    pp.get_or_add_numPr().get_or_add_numId().val=0
+    d.add_paragraph('其他选项',style='List Bullet')
+    body=check(d,'','1. 安装应用','2. **上传文件**',slots[0],'3. 检查任务','\n\n这是说明。','- 其他选项',images=1)
+    assert '<ol start="3"' in page.evaluate('raw=>FMT.renderHtml(FMT.parseMarkdown(raw))',body)
+
+    d=Document()
+    numbering=d.part.numbering_part.element
+    def_id=d.styles['List Number'].element.pPr.numPr.numId.val
+    abstract=numbering.num_having_numId(def_id).abstractNumId.val
+    custom_num=numbering.add_num(abstract)
+    custom_num.add_lvlOverride(ilvl=0).add_startOverride(4)
+    for label in ['第四步','第五步']:
+        pp=d.add_paragraph(label,style='List Number')._p.get_or_add_pPr()
+        pp.get_or_add_numPr().get_or_add_numId().val=custom_num.numId
+    check(d,'','4. 第四步','5. 第五步')
+
+    # 同一个 run、不同 run 和多列表格单元格中的图片位置不变。重复图片仅上传一次。
+    d=Document()
+    p=d.add_paragraph()
+    r=p.add_run('先点')
+    r.add_picture(BytesIO(picture))
+    r.add_text('，再点')
+    p.add_run().add_picture(BytesIO(picture))
+    p.add_run('确认导入').bold=True
+    p.add_run('。')
+    t=d.add_table(rows=2,cols=2)
+    t.cell(0,0).text='操作'
+    t.cell(0,1).text='说明'
+    cell=t.cell(1,0).paragraphs[0]
+    cell.add_run('点击')
+    cell.add_run().add_picture(BytesIO(picture))
+    cell.add_run('完成')
+    t.cell(1,1).text='成功'
+    body=check(d,'','先点'+slots[0]+'，再点'+slots[1]+'**确认导入**。',
+               '| 点击'+slots[2]+'完成 | 成功 |',images=3)
+    assert len(samples[-1]['images'])==1
+    output=page.evaluate('raw=>FMT.renderHtml(FMT.parseMarkdown(raw))',body)
+    assert output.count('<img ')==3 and '先点<img ' in output and '>，再点<img ' in output and '>点击<img ' in output
+    assert '\x00' not in body
+    check(d,'','先点，再点**确认导入**。','| 点击完成 | 成功 |',failed=3,omit_media=True)
+
     d = Document()
     for text in ('分区方案', '测试结果'):
         pp=d.add_paragraph(text)._p.get_or_add_pPr()

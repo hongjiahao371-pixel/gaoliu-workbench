@@ -1,16 +1,17 @@
 'use strict';
 const { randomUUID } = require('node:crypto');
 const { pBy } = require('./platform');
+const { draftRoute } = require('./draft_guard');
 
 // 已在浏览端核对标题和正文后，才允许调用 save。所有状态与观察器均绑定当前文档。
 // 不依赖发布按钮或发布校准规则。跨 WebSocket 调用仅传递随机标识，不导出平台页面内容。
 function draftExpr(key, phase, baseline) {
   const id = phase === 'baseline' ? randomUUID() : baseline?.id;
   const hosts = pBy(key)?.hosts || [];
-  return '(' + draftInPage.toString() + ')(' + JSON.stringify({ key, phase, id, hosts }) + ')';
+  return '(' + draftInPage.toString() + ')(' + JSON.stringify({ key, phase, id, hosts }) + ',(' + draftRoute.toString() + '))';
 }
 
-function draftInPage({ key, phase, id, hosts }) {
+function draftInPage({ key, phase, id, hosts }, route) {
   const slot = Symbol.for('gaoliu.draft.feedback');
   const previous = window[slot];
   const result = (state, reason, clicked = false) => ({ state, reason, clicked });
@@ -79,6 +80,14 @@ function draftInPage({ key, phase, id, hosts }) {
         if (time > Date.now() + 3000 || time + precision < ctx.lastWrite) continue;
       }
       const t = text.replace(/\d{1,2}:\d{2}(?::\d{2})?/, '').replace(/刚刚|[，,·()（）]/g, '').replace(/^保存草稿成功$/, '草稿保存成功');
+      // 百家号页脚只反映本地编辑缓存，点过存稿后也会重复变化。只接受独立的入箱回执。
+      if (key === 'baijiahao') {
+        if (el.closest('.word-count-holder') || el.querySelector('.word-count-holder') ||
+            !/^(?:草稿保存成功|存草稿成功|(?:文章|内容)?(?:已|已经)(?:存入|保存到|保存至)草稿箱)$/.test(t)) continue;
+        values.add(text);
+        if (ctx.clicked && !ctx.values.has(text)) success = true;
+        continue;
+      }
       const linked = /草稿/.test(t) || (status && el.matches(status)) || el.matches('[class*=save i],[id*=save i],[class*=draft-status i],#draftState');
       if (!/^(?:云端)?(?:草稿|文章|内容|修改)?(?:已|已经)?(?:自动)?(?:保存|存入|暂存)(?:成功|完毕|完成|过)?(?:到|至|为|在|于)?(?:草稿箱?|云端|服务器)?$/.test(t)) continue;
       if (!/已|成功|完成|完毕/.test(t) && !clock) continue;
@@ -154,40 +163,13 @@ function draftInPage({ key, phase, id, hosts }) {
   // 自动保存可能在原编辑文档上新增一个草稿地址。其他地址变化一律不点击。
   if (ctx.createdHref && ctx.createdHref !== location.href) return reply('manual', '编辑页切换了草稿，请手动核对');
   if (ctx.href !== location.href) {
-    const old = new URL(ctx.href);
-    // 小黑盒空白文章已有路径编号，首次输入才可能追加会话参数。只接受同一
-    // 文档、同一编号的一次追加，不接受替换会话、其他参数或切换到已存稿。
-    const heyboxSession = key === 'xiaoheihe' && ctx.touched &&
-      /^https:\/\/creator\.xiaoheihe\.cn\/creator\/editor\/draft\/article\/[\w-]+\/?$/.test(ctx.href) &&
-      /^\?draft_session_id=[\w-]{1,128}$/.test(url.search) && url.href === ctx.href + url.search;
-    const added = key !== 'xiaoheihe' && ['draft_id','draftId','article_id','articleId','id'].some(k => {
-      if (old.searchParams.has(k) || !/^[\w-]+$/.test(url.searchParams.get(k) || '')) return false;
-      const next = new URL(url.href);
-      next.searchParams.delete(k);
-      return next.href === old.href;
-    });
-    const zhihuDraft = key === 'zhihu' && old.pathname === '/write' && /^\/p\/\d+\/edit\/?$/.test(url.pathname);
-    // 微信首次保存时重写整个查询串。只接受同一登录会话、同一篇图文的指定转换。
-    // 分配文章编号本身不算成功，仍要求新保存回执和服务端的最终稿件回读。
-    const wxEditor = u => u.origin === 'https://mp.weixin.qq.com' && u.pathname === '/cgi-bin/appmsg' &&
-      !u.hash && !u.username && !u.password && u.searchParams.get('action') === 'edit' &&
-      u.searchParams.get('type') === '77' && /^media\/appmsg_edit(?:_v2)?$/.test(u.searchParams.get('t')) &&
-      /^\d+$/.test(u.searchParams.get('token')) &&
-      [...u.searchParams.keys()].every(k => u.searchParams.getAll(k).length === 1 &&
-        /^(?:action|t|type|isNew|createType|lang|token|appmsgid|reprint_confirm|timestamp)$/.test(k)) &&
-      ['timestamp','reprint_confirm','createType'].every(k => !u.searchParams.has(k) || /^\d+$/.test(u.searchParams.get(k)));
-    const wxDraft = key === 'wechat' && ctx.clicked && wxEditor(old) && wxEditor(url) &&
-      old.searchParams.get('token') === url.searchParams.get('token') &&
-      old.searchParams.get('lang') === url.searchParams.get('lang') &&
-      /^\d+$/.test(url.searchParams.get('appmsgid')) && !url.searchParams.has('isNew') &&
-      ((!old.searchParams.has('appmsgid') && old.searchParams.get('isNew') === '1') ||
-       old.searchParams.get('appmsgid') === url.searchParams.get('appmsgid'));
-    if (old.origin !== url.origin || !(added || zhihuDraft || wxDraft || heyboxSession)) return reply('manual', '编辑页地址已改变，请前往平台核对草稿');
+    const change = route(key,ctx.href,location.href,ctx.touched,ctx.clicked);
+    if (!change) return reply('manual', '编辑页地址已改变，请前往平台核对草稿');
     ctx.createdHref = location.href;
     // 分配会话不能当作一次保存。继续下方的弹窗、按钮和防重复点击检查。
-    if (!ctx.saved && !heyboxSession) {
+    if (!ctx.saved && change !== 'heybox') {
       const waiting = reply('waiting', '平台已更新编辑页地址，仍需等待保存提示');
-      if (wxDraft && !ctx.saving && !old.searchParams.has('appmsgid')) waiting.wechatCreated = true;
+      if (change === 'wechat-new' && !ctx.saving) waiting.wechatCreated = true;
       return waiting;
     }
   }
@@ -277,6 +259,12 @@ function draftInPage({ key, phase, id, hosts }) {
     return {...reply('waiting', '存稿按钮已可用，需再次核对稿件'),controlReady:true};
   }
   if (pending && (pending.target !== target || Date.now() >= pending.until)) return refuse();
+  // CDP 回读与点击之间可能发生路由或编辑区切换，点击前在同一事件循环再检查一次。
+  if (ctx.editors) {
+    try {
+      if (!ctx.recheck?.()) return reply('manual','存稿前稿件或编辑区已改变，请手动核对');
+    } catch (_) { return reply('manual','存稿前未能核对编辑区，请手动核对'); }
+  }
   ctx.clicked = true;
   ctx.saved = false;
   ctx.lastWrite = Date.now();

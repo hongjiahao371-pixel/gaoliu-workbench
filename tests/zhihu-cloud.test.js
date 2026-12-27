@@ -48,7 +48,7 @@ async function trial(mode, sm=false) {
         if(copy) throw (exprError=new Error('新页不可触发草稿动作'));
         if(expr.includes('"phase":"save"')) saves++;
         if(mode==='late-fail' && opens) return {state:'failed'};
-        return {state:mode==='failed'?'failed':'waiting',clicked:false};
+        return {state:mode==='failed'?'failed':mode==='early'?'saved':'waiting',clicked:false};
       }
       if(expr.includes('function fillInEditor(')){
         if(!expr.includes('"checkOnly":true')) throw (exprError=new Error('不允许写入稿件'));
@@ -56,7 +56,7 @@ async function trial(mode, sm=false) {
         reads++;
         if(mode==='switch') original.url=write;
         if(mode==='same-tab-switch') tab.url=write;
-        return {verified:mode!=='mismatch',layoutWarning:'加粗保留 2/3'};
+        return {verified:mode!=='mismatch' && mode!=='early',layoutWarning:'加粗保留 2/3'};
       }
       const tip = copy ? '2 分钟前 · 草稿' :
         mode==='saving'?'草稿保存中':mode==='local'?'本地草稿':mode==='expired'?'昨天 · 草稿':'刚刚 · 草稿';
@@ -123,4 +123,10 @@ test('知乎已有标签、跳转、编辑地址变化不确认存稿，保留�
     assert.equal(x.result.ok,false,mode);
     assert.deepEqual(x.closed,mode==='switch'?['copy']:[],mode);
   }
+});
+
+test('知乎提示已保存但独立回读缺标题时仍然待核对',async()=>{
+  const early=await trial('early');
+  assert.equal(early.opens,1);
+  assert.equal(early.result.ok,false);
 });

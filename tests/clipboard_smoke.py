@@ -1,4 +1,5 @@
 """Offline Chrome DOM checks. Run with python3 tests/clipboard_smoke.py."""
+import subprocess
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
@@ -67,6 +68,40 @@ def check_copy_feedback(page):
     print(f'Clipboard feedback OK: {len(outcomes)} simulated browser outcomes')
 
 
+def check_import_layout(page):
+    html = (SOURCE / 'index.html').read_text()
+    page.add_script_tag(content='var FMT = GLFormatter;\n' +
+                        html[html.index('function fileArticle('):html.index('function wordArticle(')])
+    cover = '![封面](https://example.org/a.jpg "独立封面")'
+    article = page.evaluate("src=>fileArticle(src,'测试稿.md')",cover+'\n\n# 家庭服务器指南\n\n使用方法。')
+    assert article == {'title':'家庭服务器指南','raw':cover+'\n\n使用方法。'}, article
+    # 让真实的图像转换器绘制代码，并核对传给画布的行号、文本和缩进。
+    source = '<pre><code></code><code>def demo():</code><code></code><code></code><code>    print(1)</code></pre>'
+    markup = page.evaluate("""src=>{
+        const md=FMT.htmlToMarkdown(src);
+        return FMT.generate({raw:md},{format:'rich',key:'toutiao'}).bodyHtml;
+    }""",source)
+    expr = subprocess.check_output(['node','-e',
+        "process.stdout.write(require('./platform').codeCardsExpr(require('node:fs').readFileSync(0,'utf8'),'import-test'))"],
+        cwd=SOURCE, text=True, input=markup)
+    page.evaluate("""()=>{
+        window.rows=[];
+        const proto=CanvasRenderingContext2D.prototype;
+        window.originalFill=proto.fillText;
+        proto.fillText=function(value,...args){
+            rows.push(value);
+            return originalFill.call(this,value,...args);
+        };
+    }""")
+    try:
+        cards=page.evaluate(expr)
+        assert cards.get('count')==1 and 'data-gl-card=' in cards['html'],cards
+        assert page.evaluate('rows')==['1','','2','def demo():','3','','4','','5','    print(1)']
+    finally:
+        page.evaluate("()=>{CanvasRenderingContext2D.prototype.fillText=originalFill;}")
+    print('Markdown file heading and rich code card line positions OK')
+
+
 def check():
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel='chrome', headless=True)
@@ -121,6 +156,7 @@ def check():
             '<h2 id="activity-name">主标题</h2><p>普通短句</p><p class="MsoHeading2">章节</p>' +
             '<p><span style="font-weight:750">重点</span></p><p hidden>隐藏</p>')""")
         assert sample == '# 主标题\n\n普通短句\n\n## 章节\n\n**重点**', sample
+        check_import_layout(page)
         check_copy_feedback(page)
         print(f'Chrome offline DOM OK: {len(keys)} themes, preview edits, rich HTML, footnotes and import headings')
         browser.close()

@@ -35,20 +35,31 @@ async function start(t, settings = {}) {
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const port = server.address().port, base = 'http://127.0.0.1:' + port;
-  const page = { id:'isolated', url:base + '/__demo?platform=toutiao' };
+  const page = { id:'isolated', url:PF.pBy('toutiao').url };
   class CDP {
     async reachable() { return true; }
     async pages() { return [page]; }
+    async setFileInputFiles() {
+      editor.preview = editor.nextPreview;
+      return {ok:true};
+    }
     async evaluate(pg, expr) {
       if (expr.includes('var CFG=')) return null;
       if (expr.includes('var titleCE=')) return {};
+      if (expr.startsWith('(function editorIdentity(')) return [sample().body,[],1234];
+      if (expr.includes('function inspectCover(')) {
+        const visible=editor.preview?[editor.preview]:[];
+        return {doc:1234,path:pg.url,sources:visible,visible};
+      }
+      if (expr.includes('function openToutiaoCover(')) return {ok:true};
+      if (expr.startsWith('(function(didOk)')) return {done:true};
       if (expr.includes('var T=')) {
         if (expr.includes('"checkOnly":true')) return editor.readback;
         editor.writes++;
         if (editor.formatFailure) return { bodyWritten:false, titleWritten:false, reason:editor.formatFailure };
         if (editor.paused) await new Promise(resolve => { editor.resume = resolve; });
         if (editor.fail) throw new Error('模拟编辑器断开');
-        return { titleWritten:true, bodyWritten:true, filled:2, detail:['模拟写入'] };
+        return { titleWritten:true, bodyWritten:true, filled:2, detail:['模拟写入'],url:pg.url,identity:[sample().body,[],1234] };
       }
       const document = {
         body:{ innerText:expr === PF.PAGE_BASELINE_EXPR ? editor.before : editor.after },
@@ -88,7 +99,7 @@ async function start(t, settings = {}) {
     assert.equal(r.status, status, route + ' ' + JSON.stringify(result));
     return result;
   }
-  return { api, data, disk, editor };
+  return { api, data, disk, editor, page };
 }
 
 test('后台推送与同步推送、重填、清空、导入、变更状态、发布互斥', async t => {
@@ -140,6 +151,48 @@ test('推送失败不自动重填，手动重试复用编号并重置失败状�
   assert.equal((await api('fill-pending', { tasksRevision })).attempted, 0);
   assert.deepEqual(disk().tasks.map(t => t.status), ['filled','pending']);
   assert.equal(editor.writes, 4);
+});
+
+for (const mode of ['指定文件缺失','未显示新预览','已核对后又换图']) {
+  test(mode+' 时保留已填入结果，但单篇和整批发布都不能点击',async t=>{
+    const {api,editor,data,disk}=await start(t);
+    const coverFile='selected.jpg';
+    if (mode!=='指定文件缺失') {
+      fs.mkdirSync(path.join(data,'covers'),{recursive:true});
+      fs.writeFileSync(path.join(data,'covers',coverFile),'sample');
+    }
+    if (mode==='已核对后又换图') editor.nextPreview='/confirmed.jpg';
+    const r=await api('tasks',{tasks:[{...sample(),coverFile,coverVerified:true}]});
+    assert.equal(r.tasks[0].status,'filled');
+    assert.equal(r.tasks[0].coverVerified,mode==='已核对后又换图');
+    editor.preview='/other.jpg';
+    const one=await api('publish',{id:'a',confirm:true});
+    assert.equal(one.ok,false);
+    assert.match(one.error,/封面/);
+    const batch=await api('publish/batch',{ids:['a'],confirm:true},409);
+    assert.match(batch.error,/封面/);
+    assert.equal(disk().tasks[0].status,'filled');
+    assert.equal(editor.clicks,0);
+  });
+}
+
+test('指定封面复核仍一致，才允许继续模拟发布流程',async t=>{
+  const {api,editor,data}=await start(t);
+  fs.mkdirSync(path.join(data,'covers'),{recursive:true});
+  fs.writeFileSync(path.join(data,'covers','selected.jpg'),'sample');
+  editor.nextPreview='/confirmed.jpg';
+  await api('tasks',{tasks:[{...sample(),coverFile:'selected.jpg'}]});
+  const r=await api('publish/batch',{ids:['a'],confirm:true});
+  assert.ok(r.results[0].ok);
+  assert.equal(editor.clicks,1);
+});
+
+test('正式编辑页被换成自检页后，不把模拟页当作待发布稿件',async t=>{
+  const {api,page,editor}=await start(t);
+  await api('tasks',{tasks:[sample()]});
+  page.url='http://127.0.0.1:8790/__demo?platform=toutiao';
+  assert.equal((await api('publish',{id:'a',confirm:true})).ok,false);
+  assert.equal(editor.clicks,0);
 });
 
 test('关闭发布、缺确认、标题空缺或不一致，均不能触发模拟按钮', async t => {

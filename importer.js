@@ -265,8 +265,10 @@ function resolveSafeFile(dataDir, sub, fileName) {
   const clean = String(fileName || '');
   if (!/^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp|gif|bmp)$/i.test(clean)) return null;
   const dir = ensureSubDir(dataDir, sub);
-  const full = path.join(dir, clean);
-  if (!fs.existsSync(full)) return null;
+  // 回收站保留原地址，离线暂存稿重新打开时仍能显示、推送和恢复。
+  let full = path.join(dir, clean);
+  if (!fs.existsSync(full)) full = path.join(dataDir,'media-trash',sub,clean);
+  if (!fs.existsSync(full) || !fs.lstatSync(full).isFile()) return null;
   const ext = path.extname(clean).toLowerCase();
   return { filePath: full, mime: EXT_TO_MIME[ext] || 'image/jpeg' };
 }

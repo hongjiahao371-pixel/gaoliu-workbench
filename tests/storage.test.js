@@ -131,6 +131,7 @@ test('媒体清理保留模板、历史快照、当前编辑及最近上传，�
   const second=await api('store',{revision:first.revision,docs:[],settings:{templates:{defaultHeader:'/api/media/in-template.jpg'}}});
   assert.equal((await api('media/stats')).stats.orphanCount,2);
   const payload={revision:second.revision,keepUrls:['/api/media/in-draft.jpg']};
+  payload.preview=(await api('media/stats',payload)).stats.preview.cleanup;
   const bad=path.join(data,'backups','bad.json');
   fs.writeFileSync(bad,'{');
   await api('media/cleanup',payload,500);
@@ -139,4 +140,46 @@ test('媒体清理保留模板、历史快照、当前编辑及最近上传，�
   assert.equal((await api('media/cleanup',payload)).removed,1);
   assert.equal(fs.existsSync(path.join(media,'expired.jpg')),false);
   assert.equal(fs.readdirSync(media).length,4);
+});
+
+test('跨设备登记、过期名单、回收站恢复和同名保护', async t => {
+  const {data,api}=await setup(t);
+  const {revision}=await api('store');
+  const media=path.join(data,'media');
+  fs.mkdirSync(media);
+  const stats=async()=>(await api('media/stats')).stats;
+  const plan=async()=>({revision,preview:(await stats()).preview.cleanup});
+  const add=name=>{
+    const file=path.join(media,name);
+    fs.writeFileSync(file,'synthetic');
+    fs.utimesSync(file,1000,1000);
+  };
+  add('a.png');
+  const before=await plan();
+  await api('media/keep',{keepUrls:['/api/media/a.png']});
+  assert.equal((await stats()).orphanCount,0);
+  await api('media/cleanup',before,409);
+  add('b.png');
+  const old=await plan();
+  add('c.png');
+  await api('media/cleanup',old,409);
+  await api('media/cleanup',{revision},409);
+  assert.equal(fs.readdirSync(media).length,3);
+  const info=await api('media/cleanup',await plan());
+  assert.deepEqual(fs.readdirSync(media),['a.png']);
+  assert.equal(info.stats.trashCount,2);
+  assert.equal(info.freedBytes,0);
+  const imp=require('../importer');
+  assert.equal(fs.readFileSync(imp.resolveMediaFile(data,'b.png').filePath,'utf8'),'synthetic');
+  assert.equal((await api('media/purge',{revision,preview:info.stats.preview.purge})).changed,0);
+  const restore={revision,preview:info.stats.preview.restore};
+  add('b.png');
+  await api('media/restore',restore,409);
+  fs.unlinkSync(path.join(media,'b.png'));
+  const undo=await api('media/restore',restore);
+  assert.equal(undo.changed,2);
+  assert.equal(undo.stats.trashCount,0);
+  assert.equal(undo.stats.orphanCount,0);
+  assert.equal(fs.readdirSync(media).length,3);
+  assert.ok(storage.collectMedia({raw:'/api/cover/b.png'},[],[]).media.has('b.png'));
 });

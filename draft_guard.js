@@ -81,4 +81,46 @@ function guardExpr(task, rule) {
     'catch(_){return {empty:false,reason:"无法读取平台编辑器，请手动核对"};}})()';
 }
 
-module.exports = { guardExpr, checkEmpty, editorHint };
+// 只有正文已经写入，才允许一次同文档的新稿编号分配。写入和存稿共用相同的判定。
+function draftRoute(key, from, href, touched, clicked) {
+  if (href === from) return 'same';
+  if (!touched && !clicked) return '';
+  const old = new URL(from), url = new URL(href);
+  if (old.origin !== url.origin) return '';
+  // 小黑盒空白文章已有路径编号，首次输入才可能追加会话参数。只接受同一
+  // 文档、同一编号的一次追加，不接受替换会话、其他参数或切换到已存稿。
+  const heyboxSession = key === 'xiaoheihe' && touched &&
+    /^https:\/\/creator\.xiaoheihe\.cn\/creator\/editor\/draft\/article\/[\w-]+\/?$/.test(from) &&
+    /^\?draft_session_id=[\w-]{1,128}$/.test(url.search) && url.href === from + url.search;
+  const ids = ['draft_id','draftId','article_id','articleId','id'];
+  const demo = old.hostname === '127.0.0.1' && old.pathname === '/__demo';
+  const added = key !== 'xiaoheihe' && (demo || !['wechat','zhihu'].includes(key)) &&
+    !ids.some(k => old.searchParams.has(k)) && ids.some(k => {
+    if (url.searchParams.getAll(k).length !== 1 || !/^[\w-]+$/.test(url.searchParams.get(k) || '')) return false;
+    const next = new URL(url.href);
+    next.searchParams.delete(k);
+    return next.href === old.href;
+  });
+  const zhihuDraft = key === 'zhihu' && from === 'https://zhuanlan.zhihu.com/write' &&
+    /^https:\/\/zhuanlan\.zhihu\.com\/p\/\d+\/edit\/?$/.test(href);
+  // 微信首次保存时重写整个查询串。只接受同一登录会话、同一篇图文的指定转换。
+  // 分配文章编号本身不算成功，仍要求新保存回执和服务端的最终稿件回读。
+  const wxEditor = u => u.origin === 'https://mp.weixin.qq.com' && u.pathname === '/cgi-bin/appmsg' &&
+    !u.hash && !u.username && !u.password && u.searchParams.get('action') === 'edit' &&
+    u.searchParams.get('type') === '77' && /^media\/appmsg_edit(?:_v2)?$/.test(u.searchParams.get('t')) &&
+    /^\d+$/.test(u.searchParams.get('token')) &&
+    [...u.searchParams.keys()].every(k => u.searchParams.getAll(k).length === 1 &&
+      /^(?:action|t|type|isNew|createType|lang|token|appmsgid|reprint_confirm|timestamp)$/.test(k)) &&
+    ['timestamp','reprint_confirm','createType'].every(k => !u.searchParams.has(k) || /^\d+$/.test(u.searchParams.get(k)));
+  const wxDraft = key === 'wechat' && clicked && wxEditor(old) && wxEditor(url) &&
+    old.searchParams.get('token') === url.searchParams.get('token') &&
+    old.searchParams.get('lang') === url.searchParams.get('lang') &&
+    /^\d+$/.test(url.searchParams.get('appmsgid')) && !url.searchParams.has('isNew') &&
+    ((!old.searchParams.has('appmsgid') && old.searchParams.get('isNew') === '1') ||
+     old.searchParams.get('appmsgid') === url.searchParams.get('appmsgid'));
+  if (heyboxSession) return 'heybox';
+  if (wxDraft) return old.searchParams.has('appmsgid') ? 'wechat' : 'wechat-new';
+  return added || zhihuDraft ? 'assigned' : '';
+}
+
+module.exports = { guardExpr, checkEmpty, editorHint, draftRoute };

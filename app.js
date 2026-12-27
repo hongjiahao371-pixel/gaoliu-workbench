@@ -261,45 +261,95 @@ function restoreBackup(parsed, fromFile, request) {
   if (parsed.tasks) draftTabs.clear();
   return { ...storeResponse(), backups:listBackups() };
 }
-function scanMediaFolder(dir, refSet, graceMs) {
-  const out = { totalCount: 0, totalBytes: 0, usedCount: 0, orphanCount: 0, orphanBytes: 0, orphans: [] };
-  if (!fs.existsSync(dir)) return out;
-  const now = Date.now();
-  try {
-    for (const name of fs.readdirSync(dir)) {
-      if (/^\./.test(name)) continue;
-      const fp = path.join(dir, name);
-      const st = fs.statSync(fp);
-      if (!st.isFile()) continue;
-      out.totalCount++;
-      out.totalBytes += st.size;
-      const isRecent = graceMs > 0 && (now - st.mtimeMs) < graceMs;
-      if (refSet.has(name) || isRecent) {
-        out.usedCount++;
-      } else {
-        out.orphanCount++;
-        out.orphanBytes += st.size;
-        out.orphans.push({ name: name, path: fp, size: st.size });
+// 暂存稿不上传正文。不同设备只续报媒体文件名，重启后仍保护七天。
+const mediaDay = 86400000;
+const mediaUsageFile = path.join(DATA,'media-usage.json');
+const mediaTrash = path.join(DATA,'media-trash');
+function recentDraftFiles(keepUrls = []) {
+  const now = Date.now(), usage=load(mediaUsageFile,{});
+  if (!usage||typeof usage!=='object'||Array.isArray(usage)||Object.values(usage).some(x=>!Number.isFinite(x)))
+    throw invalid('图片暂存记录异常，请先检查媒体登记文件',409);
+  const names=new Set();
+  for (const link of keepUrls) {
+    const match=typeof link==='string' && /^(?:\/api\/(?:media|cover)\/)?([a-z\d_-]+\.(?:jpe?g|gif|png|webp|bmp))$/i.exec(link);
+    if (match) names.add(match[1]);
+  }
+  let changed=false;
+  for (const [name,until] of Object.entries(usage)) {
+    if (until<=now) { delete usage[name];changed=true; }
+  }
+  for (const name of names) {
+    if (usage[name]>now+6*mediaDay) continue;
+    if (!IMP.resolveCoverFile(DATA,name)) continue;
+    usage[name]=now+7*mediaDay;
+    changed=true;
+  }
+  if (keepUrls.length && changed) save(mediaUsageFile,usage);
+  return Object.keys(usage);
+}
+function mediaPlan(extraUrls) {
+  if (fs.existsSync(mediaTrash)&&!fs.lstatSync(mediaTrash).isDirectory()) throw invalid('图片回收站目录异常',409);
+  const files = fs.readdirSync(BACKUP_DIR).filter(name => /\.json$/i.test(name)).map(name => path.join(BACKUP_DIR, name));
+  const refs = collectMedia(store, [...extraUrls,...recentDraftFiles()], files);
+  const totals=()=>({totalCount:0,totalBytes:0,orphanCount:0,orphanBytes:0});
+  const stats={...totals(),media:totals(),covers:totals(),trashCount:0,trashBytes:0,purgeCount:0};
+  const actions={cleanup:[],restore:[],purge:[]};
+  const now=Date.now();
+  for (const folder of ['media','covers']) {
+    const used=folder==='media'?refs.media:refs.cover;
+    for (const trash of [false,true]) {
+      const dir=path.join(trash?mediaTrash:DATA,folder);
+      if (!fs.existsSync(dir)) continue;
+      if (!fs.lstatSync(dir).isDirectory()) throw invalid('媒体目录异常，已停止操作',409);
+      for (const name of fs.readdirSync(dir).sort()) {
+        if (!/^[a-z\d_-]+\.(?:jpe?g|gif|png|webp|bmp)$/i.test(name)) continue;
+        const file=path.join(dir,name),st=fs.lstatSync(file);
+        if (!st.isFile()) continue;
+        const item={folder,name,file,size:st.size,mtime:st.mtimeMs,ctime:st.ctimeMs,ino:st.ino};
+        if (trash) {
+          stats.trashCount++; stats.trashBytes+=st.size;
+          actions.restore.push(item);
+          if (!used.has(name) && now-st.ctimeMs>=30*mediaDay) actions.purge.push(item);
+          continue;
+        }
+        const orphan=!used.has(name) && now-st.mtimeMs>=mediaDay;
+        for (const count of [stats,stats[folder]]) {
+          count.totalCount++; count.totalBytes+=st.size;
+          if (orphan) {count.orphanCount++;count.orphanBytes+=st.size;}
+        }
+        if (orphan) actions.cleanup.push(item);
       }
     }
-  } catch (e) {}
-  return out;
+  }
+  stats.usedCount=stats.totalCount-stats.orphanCount;
+  stats.purgeCount=actions.purge.length;
+  // 文件只限服务端扫描出的同一批。确认期间新增、改动、重新被引用都要重扫。
+  stats.preview={};
+  for (const [act,items] of Object.entries(actions))
+    stats.preview[act]=crypto.createHash('sha256').update(JSON.stringify([act,items])).digest('hex');
+  return {stats,actions};
 }
-function getMediaStats(extraUrls) {
-  const files = fs.readdirSync(BACKUP_DIR).filter(name => /\.json$/i.test(name)).map(name => path.join(BACKUP_DIR, name));
-  const refs = collectMedia(store, extraUrls, files);
-  const m = scanMediaFolder(path.join(DATA, 'media'), refs.media, 24 * 3600000);
-  const c = scanMediaFolder(path.join(DATA, 'covers'), refs.cover, 24 * 3600000);
-  return {
-    totalCount: m.totalCount + c.totalCount,
-    totalBytes: m.totalBytes + c.totalBytes,
-    usedCount: m.usedCount + c.usedCount,
-    orphanCount: m.orphanCount + c.orphanCount,
-    orphanBytes: m.orphanBytes + c.orphanBytes,
-    media: { totalCount: m.totalCount, orphanCount: m.orphanCount, orphanBytes: m.orphanBytes },
-    covers: { totalCount: c.totalCount, orphanCount: c.orphanCount, orphanBytes: c.orphanBytes },
-    _orphans: m.orphans.concat(c.orphans)
-  };
+function changeMedia(action, b, keepUrls) {
+  requireIdle();
+  checkRevision(b);
+  const plan=mediaPlan(keepUrls);
+  if (b.preview!==plan.stats.preview[action]) throw invalid('图片清单已有变化，请重新扫描后确认',409);
+  let changed=0, freedBytes=0;
+  for (const item of plan.actions[action]) {
+    if (action==='purge') {
+      fs.unlinkSync(item.file);
+      freedBytes+=item.size;
+    } else {
+      const dir=path.join(action==='cleanup'?mediaTrash:DATA,item.folder);
+      fs.mkdirSync(dir,{recursive:true,mode:0o700});
+      const dest=path.join(dir,item.name);
+      if (fs.existsSync(dest)) throw invalid('发现同名图片，已停止操作。请重新扫描',409);
+      fs.renameSync(item.file,dest);
+      if (action==='restore') fs.utimesSync(dest,new Date(),new Date());
+    }
+    changed++;
+  }
+  return {ok:true,changed,removed:action==='restore'?0:changed,freedBytes,stats:mediaPlan(keepUrls).stats};
 }
 
 /* ---------------- 浏览器窗口 ---------------- */
@@ -388,22 +438,16 @@ function mergedRule(key) {
 function isEditorUrl(url) { return /write|publish|edit|create|upload|article|post|draft|builder|graphic/i.test(url || ''); }
 
 async function pageFor(key, preferEditor, forDraft = false) {
-  const pages = await cdp.pages();
-  const hits = pages.filter(function (p) {
-    const m = PF.matchPlatform(p.url);
-    return m && m.key === key;
-  });
-  if (!hits.length) return null;
-  const real = hits.filter(pg => !pg.url.includes('/__demo'));
-  const candidates = real.length ? real : hits;
-  if (key === 'wechat' && forDraft && real.length) {
+  const candidates = (await cdp.pages()).filter(p => realPlatform(p.url)?.key === key);
+  if (!candidates.length) return null;
+  if (key === 'wechat' && forDraft) {
     // 登录后首页和上一次的图文页可能同时存在。只在同一后台会话内选择编辑器。
-    const tabs = real.map(page => ({ page, ctx:wechatTabContext(page) })).filter(t => t.ctx?.token);
+    const tabs = candidates.map(page => ({ page, ctx:wechatTabContext(page) })).filter(t => t.ctx?.token);
     const homes = tabs.filter(t => new URL(t.page.url).pathname === '/cgi-bin/home');
     const sessions = new Set((homes.length ? homes : tabs).map(t => t.ctx.token));
     if (sessions.size > 1) throw new Error('检测到多个公众号登录会话，请保留目标账号的后台和编辑页，核对其他页面后再试。未写入稿件');
     const active = tabs.filter(t => sessions.has(t.ctx.token));
-    return (active.find(t => t.ctx.editor) || homes[0] || active[0])?.page || real[0];
+    return (active.find(t => t.ctx.editor) || homes[0] || active[0])?.page || candidates[0];
   }
   if (preferEditor) {
     const ed = candidates.filter(function (p) { return isEditorUrl(p.url); });
@@ -452,7 +496,11 @@ async function syncAll() {
     }
     const keys = Object.keys(grouped);
     for (const key of keys) {
-      const g = grouped[key], p = g.p, prev = accounts[key] || {};
+      const g = grouped[key], p = g.p, cached = accounts[key];
+      const wasDemo = !!(cached?.demo || String(cached?.url || '').includes('/__demo'));
+      // 模拟页不能替换正式账号，正式页面首次同步也不继承演示昵称、统计或作品。
+      if (g.isDemo && cached && !wasDemo) continue;
+      const prev = cached && wasDemo === g.isDemo ? cached : {};
       const anyLoggedIn = g.items.some(function (d) { return !!(d.account || d.loggedIn === true); });
       const allLooksLogin = g.items.every(function (d) { return !!d.looksLogin && !d.account && !d.loggedIn; });
       const bestAcc = (g.items.find(function (d) { return !!d.account; }) || {}).account || '';
@@ -1194,6 +1242,7 @@ async function ensurePlatformTabOpen(key, onStep) {
   }
   if (typeof onStep === 'function') onStep('正在自动打开 ' + pl.name + ' 创作页…');
   const url = (store.settings && store.settings.urls && store.settings.urls[key]) || pl.url;
+  if (realPlatform(url)?.key !== key) throw new Error('创作页地址与目标平台不符，请核对平台设置');
   const tid = await cdp.openTab(url);
   if (!tid) return { page: null, reason: '无法打开 ' + pl.name + ' 页面' };
   opened[key] = 1;
@@ -1203,7 +1252,7 @@ async function ensurePlatformTabOpen(key, onStep) {
     await sleep(500);
     const pages = await cdp.pages().catch(function () { return []; });
     target = pages.find(function (p) { return p.id === tid; }) || await pageFor(key, true);
-    if (!target || !target.url || target.url === 'about:blank') continue;
+    if (!sameDraftPlatform(target,key)) continue;
     try {
       const st = await cdp.evaluate(target, '(function(){' +
         'var rs=document.readyState;' +
@@ -1217,7 +1266,7 @@ async function ensurePlatformTabOpen(key, onStep) {
       }
     } catch (e) {}
   }
-  return { page: target, autoOpened: true };
+  return { page:sameDraftPlatform(target,key) ? target : null, autoOpened:true };
 }
 
 /* 若封面为 WebP / BMP 等微信/百家号/头条封面弹窗拒收的格式，利用浏览器 <canvas> 无损转为标准 JPG（零外部依赖，结果落盘复用） */
@@ -1315,7 +1364,11 @@ async function uploadCoverForPlatform(page, key, cov, rule, onStep, blankCoverDo
       const state = await read();
       if (!state || state.document !== before.document || state.path !== before.path) break;
       if (state.visible.length === 1 && !before.sources.includes(state.visible[0]))
-        return { ok:true, detail:'封面：知乎封面区已显示新图' };
+        return { ok:true, detail:'封面：知乎封面区已显示新图', verify:async () => {
+          const current = await read();
+          return current?.document === state.document && current?.path === state.path &&
+            current?.visible?.length === 1 && current.visible[0] === state.visible[0];
+        }};
     }
     return { ok:false, reason:'已选择文件，尚未确认知乎封面更新，请在编辑页核对' };
   }
@@ -1341,7 +1394,11 @@ async function uploadCoverForPlatform(page, key, cov, rule, onStep, blankCoverDo
       const after = await readPreview(selector);
       if (!after || after.doc !== before.doc || after.path !== before.path) break;
       if (after.visible.length === 1 && !before.sources.includes(after.visible[0]))
-        return {ok:true, detail:'封面：' + name + '封面区已显示新图'};
+        return {ok:true, detail:'封面：' + name + '封面区已显示新图', verify:async () => {
+          const current = await readPreview(selector);
+          return current?.doc === after.doc && current?.path === after.path &&
+            current?.visible?.length === 1 && current.visible[0] === after.visible[0];
+        }};
       await sleep(350);
     }
     return {ok:false, reason:'尚未确认' + name + '封面更新，请在编辑页核对'};
@@ -1646,7 +1703,7 @@ async function uploadCoverForPlatform(page, key, cov, rule, onStep, blankCoverDo
                 'var dlg=dlgs[dlgs.length-1]||null;' +
                 'if(!dlg){' +
                 // 空封面的样式也是 url("")。仅接受可见、已换成远端图片的预览。
-                ' return {closed:true, covChanged:curCovBg!==prevCovBg, hasCov:!!(prev&&prev.offsetWidth&&prev.offsetHeight&&/^url\\("?https?:\\/\\//i.test(curCovBg))};' +
+                ' return {closed:true, preview:curCovBg, covChanged:curCovBg!==prevCovBg, hasCov:!!(prev&&prev.offsetWidth&&prev.offsetHeight&&/^url\\("?https?:\\/\\//i.test(curCovBg))};' +
                 '}' +
                 'if(confirmed||dlgs.length!==1)return {waiting:true};' +
                 'var btns=Array.from(dlg.querySelectorAll("button, a.weui-desktop-btn")).filter(function(b){var r=b.getBoundingClientRect();return r.width>0&&r.height>0;});' +
@@ -1673,7 +1730,10 @@ async function uploadCoverForPlatform(page, key, cov, rule, onStep, blankCoverDo
               if (act && act.clicked === 'next') { clickedNext = true; await sleep(900); continue; }
               if (act && act.clicked === 'confirm') { clickedConfirm = true; await sleep(900); continue; }
               if (act && act.closed && clickedNext && act.covChanged && act.hasCov) {
-                return { ok:true, detail:'封面：公众号封面区已显示新图' };
+                return { ok:true, detail:'封面：公众号封面区已显示新图', verify:async () => {
+                  const current = await cdp.evaluate(page,'(function(){const p=document.querySelector(".js_cover_preview_new");return p&&p.offsetWidth&&p.offsetHeight&&p.style.backgroundImage;})()',3000);
+                  return !!act.preview && current === act.preview;
+                }};
               }
               if (act && act.closed && !clickedConfirm) break;
               await sleep(550);
@@ -1809,8 +1869,13 @@ async function uploadCoverForPlatform(page, key, cov, rule, onStep, blankCoverDo
 
 // 只保留运行期间的标签绑定。重启、换稿或关页后不猜测同一平台的其他标签，也不落盘登录链接。
 const draftTabs = new Map();
+// matchPlatform 也识别本机模拟页。正式工作流只接受平台自己的页面。
+function realPlatform(url) {
+  const platform = PF.matchPlatform(url);
+  return platform && new URL(url).hostname !== '127.0.0.1' ? platform : null;
+}
 function sameDraftPlatform(page, key) {
-  return page && PF.matchPlatform(page.url)?.key === key;
+  return page && realPlatform(page.url)?.key === key;
 }
 async function findDraftTab(task) {
   const binding = draftTabs.get(task.id);
@@ -1820,35 +1885,33 @@ async function findDraftTab(task) {
 }
 // 标签可被用户拿来编辑另一篇。只在写入结束时记录页面指纹，不落盘平台网址、
 // 令牌或额外正文。定位时再次比对，不能确定时只打开该平台的列表。
-async function draftPageFingerprint(pg, task) {
-  if (!pg || !task.title) return null;
-  const url = new URL(pg.url);
-  if (url.origin === 'http://127.0.0.1:'+PORT && url.pathname === '/__demo') return pg.url;
-  if (url.protocol !== 'https:') return null;
-  function fingerprint(fields, title, href) {
-    if (location.href !== href || !fields?.title || !fields.body) return null;
-    const val = e => (e.CodeMirror?.getValue?.() ?? e.value ?? e.innerText ?? '').trim();
-    if (val(fields.title) !== title) return null;
-    const body = val(fields.body);
-    if (!body) return null;
-    const images=Array.from(fields.body.querySelectorAll('img:not(.ProseMirror-separator)'),img=>img.currentSrc||img.src);
-    if (images.some(src=>!src || !/^https:\/\//i.test(src))) return null;
-    return [body, images];
-  }
-  const fields='('+PF.findEditors.toString()+')('+JSON.stringify(mergedRule(task.platform))+',true,'+!!task.rich+',true)';
-  const proof = await cdp.evaluate(pg,'('+fingerprint.toString()+')('+fields+',...'+JSON.stringify([task.title.trim(),pg.url])+')',4000);
-  if (!Array.isArray(proof)) return null;
-  return crypto.createHash('sha256').update(JSON.stringify([pg.url,proof])).digest('hex');
+function identityHash(url, proof) {
+  if (!url || !Array.isArray(proof)) return null;
+  return crypto.createHash('sha256').update(JSON.stringify([url,proof])).digest('hex');
 }
-async function locatePlatformDraft(task) {
+async function draftPageFingerprint(pg, task) {
+  if (!sameDraftPlatform(pg,task.platform) || new URL(pg.url).protocol !== 'https:') return null;
+  const article = PF.pBy(task.platform)?.kind === 'article';
+  if (article && !task.title?.trim()) return null;
+  const fields='('+PF.findEditors.toString()+')('+JSON.stringify(mergedRule(task.platform))+','+article+','+!!task.rich+',true)';
+  const proof = await cdp.evaluate(pg,'('+PF.editorIdentity.toString()+')('+fields+',...'+JSON.stringify([article?task.title.trim():'',pg.url])+')',4000);
+  return identityHash(pg.url,proof);
+}
+async function verifiedTaskTab(task) {
   const binding = draftTabs.get(task.id);
   if (binding?.fingerprint && binding.task === task) {
     const pg = await findDraftTab(task);
     if (pg && await draftPageFingerprint(pg,task).catch(()=>null) === binding.fingerprint &&
-        (await findDraftTab(task))?.url === pg.url && await cdp.activate(pg.id) !== false)
-      return {ok:true};
+        (await findDraftTab(task))?.url === pg.url) return pg;
   }
-  if (task.delivery !== 'draft' || !['draft_saved','draft_unknown','done'].includes(task.status))
+  return null;
+}
+async function locatePlatformDraft(task) {
+  const pg = await verifiedTaskTab(task);
+  if (pg && await cdp.activate(pg.id) !== false) return {ok:true};
+  if (task.delivery !== 'draft')
+    throw invalid('未能核对原编辑页，可能已关闭、刷新或换稿。请在远程浏览器自行查找并核对稿件',409);
+  if (!['draft_saved','draft_unknown','done'].includes(task.status))
     throw invalid('未能核对原标签页，请在平台草稿箱按标题查找',409);
   const pages = await cdp.pages();
   const listUrls = {
@@ -1953,7 +2016,7 @@ async function selectDraftEditor(task, page, rule, allowOpen, onStep) {
     } else if (key === 'yidian') url = 'https://mp.yidianzixun.com/?r=' + Date.now() + '#/Writing/articleEditor';
     else if (key === 'xiaoheihe') url = 'https://creator.xiaoheihe.cn/creator/editor/draft/article';
     else if (['zhihu','toutiao','baijiahao','juejin','bilibili','csdn','sspai','sohu','cto51','qie'].includes(key)) url = PF.pBy(key).url;
-    if (newSmzdm || (url && PF.matchPlatform(url)?.key === key)) {
+    if (newSmzdm || (url && realPlatform(url)?.key === key)) {
       onStep('保留原页面，正在打开新的空白编辑页…');
       const newEditor = newSmzdm ? await openSmzdmDraft() : null;
       const id = newEditor ? null : await cdp.openTab(url);
@@ -2044,7 +2107,7 @@ async function confirmWechatDraft(task, editor) {
 
 // 知乎的时间和值得买的自动保存提示只能用于开始核对。必须在新标签里独立加载同一编号的稿件，
 // 再次核对原页，才能替代缺失的保存回执。新标签只滚动和读取，不触发输入或保存。
-async function confirmEditorDraft(task, page, rule, baseline, onStep) {
+async function confirmEditorDraft(task, page, rule, baseline, onStep, delivered=task, pictures) {
   if (task.delivery !== 'draft' || !task.title?.trim()) return null;
   const sm = task.platform === 'smzdm';
   const name = sm ? '什么值得买' : '知乎';
@@ -2056,6 +2119,7 @@ async function confirmEditorDraft(task, page, rule, baseline, onStep) {
   const failed = {ok:false,reason:'未能独立核对'+name+'草稿，请在草稿箱的「文章」列表检查标题、正文和配图，请勿重复推送'};
   const expected = (task.bodyHtml?.match(/<img\b/gi) || []).length;
   function inspect(href, expected, scroll, sm) {
+    if (scroll && location.href === 'about:blank') return 'waiting';
     if (location.href !== href || navigator.onLine === false) return 'blocked';
     const shown = sel => [...document.querySelectorAll(sel)].filter(el =>
       !el.closest('[contenteditable=true],[hidden],[inert],[aria-hidden=true]') &&
@@ -2083,7 +2147,7 @@ async function confirmEditorDraft(task, page, rule, baseline, onStep) {
     '(' + inspect.toString() + ')(...' + JSON.stringify([href,expected,scroll,sm]) + ')', 3500);
   const source = await status(editor,false);
   if (source !== 'ready') return source === 'waiting' ? null : failed;
-  const read = PF.readbackExpr(task,rule);
+  const read = PF.readbackExpr(delivered,rule,{pictures});
   if (!(await cdp.evaluate(editor,read,6500))?.verified) return failed;
   onStep('正在独立打开'+name+'草稿，核对标题、正文和配图…');
   const existing = new Set((await cdp.pages()).map(p => p.id));
@@ -2098,7 +2162,7 @@ async function confirmEditorDraft(task, page, rule, baseline, onStep) {
       const pages = await cdp.pages();
       if (!pages.some(p => p.id === editor.id && p.url === href)) return failed;
       const pg = pages.find(p => p.id === id);
-      if (!pg || pg.url === 'about:blank') continue;
+      if (!pg || !pg.url || pg.url === 'about:blank') continue;
       if (pg.url !== href) return failed;
       const state = await status(pg,true);
       if (state === 'blocked') return failed;
@@ -2199,12 +2263,12 @@ async function confirmHeyboxList(task, page, listing, check, onStep, rule, deliv
       href = copy.url;
       const ready = '('+images.toString()+')(...'+JSON.stringify([href,count])+')';
       if (!await cdp.evaluate(copy,ready,3500)) continue;
-      const proof = await cdp.evaluate(copy,PF.readbackExpr(delivered,rule),7000);
+      const proof = await cdp.evaluate(copy,PF.readbackExpr(delivered,rule,{pictures:check.pictures}),7000);
       if (!proof?.verified || !await cdp.evaluate(copy,ready,3500)) continue;
       const last = await findDraftTab(task);
       if (last?.id !== listing.id || last.url !== url) break;
       verified = true;
-      const layoutWarning = [...new Set([check.layoutWarning,proof.layoutWarning].filter(Boolean))].join('，');
+      const layoutWarning = [...new Set([check.layoutWarning,proof.layoutWarning].filter(Boolean).flatMap(v=>v.split('，')))].join('，');
       return {ok:true,layoutWarning,detail:'已重新打开小黑盒草稿，核对文章标题、正文和 '+count+' 张配图，请手动发布'};
     }
   } catch (_) { return clicked ? unread : pending; }
@@ -2220,6 +2284,159 @@ async function confirmHeyboxList(task, page, listing, check, onStep, rule, deliv
   return clicked ? unread : pending;
 }
 
+// 百家号页脚只确认编辑缓存。没有明确入箱回执时，必须在作品管理的草稿列表
+// 确认唯一标题，再独立加载本次分配的文章编号，不能拿原编辑页替代平台草稿。
+async function confirmBaijiahaoDraft(task,page,rule,baseline,onStep,delivered,read,pictures) {
+  const list = 'https://baijiahao.baidu.com/builder/rc/content';
+  // 作品管理先补全默认分页，切到草稿后再写入固定筛选条件。仅接受这三种完整地址。
+  const pagination = list+'?currentPage=1&pageSize=10&search=&type=&collection=';
+  const routes = [list,pagination+'&startDate=&endDate=',pagination+'draft&startDate=&endDate=&clearBeforeFetch=false'];
+  const source = await findDraftTab(task);
+  const href = source?.url;
+  const failed = {ok:false,reason:'百家号未能确认入箱，请到作品管理的「草稿」核对标题和正文，请勿重复推送'};
+  if (source?.id !== page.id || page.url !== 'https://baijiahao.baidu.com/builder/rc/edit?type=news' ||
+      !/^https:\/\/baijiahao\.baidu\.com\/builder\/rc\/edit\?(?:type=news&article_id=\d+|article_id=\d+&type=news)$/.test(href)) return failed;
+  // 所有操作仅限本次新增的独立标签。只允许切换一次非按钮的「草稿」选项卡。
+  const articleId = href.match(/article_id=(\d+)/)[1];
+  const expectedImages = delivered.rich ? (delivered.bodyHtml?.match(/<img\b/gi) || []).length : 0;
+  function inspect(url,title,select,editor,allowed,origin,stage,articleId,expectedImages) {
+    if (location.href === 'about:blank') return origin ? 'blocked' : 'opening';
+    if (navigator.onLine === false || (origin && performance.timeOrigin !== origin)) return 'blocked';
+    // CDP 标签与页面的地址可能暂时不同，先等两者对齐，绝不在这个窗口内点击。
+    if (location.href !== url) return allowed.includes(location.href) ? 'aligning' : 'blocked';
+    const shown = el => el.offsetWidth && el.offsetHeight && !el.closest('[hidden],[aria-hidden=true],[inert]') &&
+      el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});
+    if (document.readyState !== 'complete') return 'waiting';
+    // 作品管理的带货收益提示与本次图文无关。只排除已识别的静态通知，不点击通知。
+    const blocked = [...document.querySelectorAll('dialog[open],[role=dialog],[role=alert],[role=alertdialog],.cheetah-modal,[aria-modal=true]')]
+      .some(el=>shown(el) && !(!editor && el.matches?.('.cheetah-alert-info[role=alert]:not([aria-modal=true])') &&
+        /^您的带货内容中存在下架商品，将影响收益，点此快速查看并处理相关内容[~～]查看$/.test(el.innerText.replace(/\s/g,''))));
+    if (blocked) return 'blocked';
+    if (editor) {
+      const titles = [...document.querySelectorAll('.input-box [contenteditable=true],[class*=FeEditorApp][contenteditable=true],input[placeholder*="标题"],textarea[placeholder*="标题"]')].filter(shown);
+      if (!titles.some(el => (el.value ?? el.innerText ?? '').trim()===title)) return 'waiting';
+      const frame = document.getElementById('ueditor_0');
+      const root = frame?.contentDocument?.body || frame;
+      if (!root || !shown(root) || (!root.innerText?.trim() && !root.querySelector('img'))) return 'waiting';
+      const images = [...root.querySelectorAll('img:not(.ProseMirror-separator)')];
+      const pending = images.find(img => !img.complete || !img.naturalWidth || !img.naturalHeight);
+      if (!pending) return images.length < expectedImages ? 'waiting' : 'ready';
+      pending.scrollIntoView({block:'center',behavior:'instant'});
+      return 'waiting';
+    }
+    const tabs = [...document.querySelectorAll('.cheetah-tabs-tab-btn[role=tab]')].filter(el => shown(el) && el.innerText.trim() === '草稿');
+    if (tabs.length !== 1) return tabs.length ? 'blocked' : 'waiting';
+    const tab = tabs[0];
+    const action = 'a,button,form,input,textarea,[contenteditable=true],[role=button],[onclick],[href],[data-action]';
+    if (!tab.matches('div,span') || tab.closest(action) || tab.querySelector(action) ||
+        tab.textContent.trim() !== '草稿' || tab.closest('[aria-disabled=true],[aria-busy=true]')) return 'blocked';
+    if (tab.getAttribute('aria-selected') !== 'true') {
+      if (!select || stage===2 || tab.getAttribute('aria-selected') !== 'false') return 'waiting';
+      tab.click();
+      return 'selected';
+    }
+    const group = tab.closest('[role=tablist],.cheetah-tabs-nav-list') || document;
+    const active = [...group.querySelectorAll('.cheetah-tabs-tab-btn[role=tab]')].filter(el =>
+      shown(el) && el.getAttribute('aria-selected') === 'true');
+    if (active.length !== 1 || active[0] !== tab) return 'blocked';
+    if (stage===1) return 'waiting'; // 不是草稿过滤条件，不能凭列表里同名的已发布文章确认。
+    const panelId = tab.getAttribute('aria-controls');
+    if (stage===2 && !/^rc-tabs-\d+-panel-draft$/.test(panelId)) return 'blocked';
+    const scope = panelId ? document.getElementById(panelId) : document.body;
+    if (scope && !scope.offsetHeight && stage===2) {
+      // 目前百家号把真实列表放在空标签面板外。只查指定作品列表，不访问预览链接。
+      const lists = [...document.querySelectorAll('.client_pages_content_v2 > .client_pages_content_v2_components_articleList')].filter(shown);
+      if (lists.length !== 1) return lists.length ? 'blocked' : 'waiting';
+      const list = lists[0];
+      if (list.closest('[aria-busy=true]') || list.querySelector('[aria-busy=true]')) return 'waiting';
+      const links = [...list.querySelectorAll(':scope > .client_pages_content_v2_components_articleItem > .article-info .title > a.cheetah-public')];
+      const matches = links.filter(el => shown(el) && el.innerText.trim()===title);
+      if (matches.length !== 1) return matches.length ? 'blocked' : 'waiting';
+      const target = matches[0].getAttribute('href');
+      if (!target) return 'waiting';
+      return target==='http://baijiahao.baidu.com/builder/preview/s?id='+articleId ||
+        target==='https://baijiahao.baidu.com/builder/preview/s?id='+articleId ? 'ready' : 'blocked';
+    }
+    if (!scope || !shown(scope) || scope.querySelector('[aria-busy=true]')) return 'waiting';
+    const labels = [...scope.querySelectorAll('a,span,div,h1,h2,h3,p,li,em')].filter(el => shown(el) &&
+      !el.closest('textarea,[contenteditable=true],[role=tab]') && el.innerText.trim() === title);
+    const unique = labels.filter(el => !labels.some(child => child !== el && el.contains(child)));
+    return unique.length === 1 ? 'ready' : unique.length ? 'blocked' : 'waiting';
+  }
+  const opened = [];
+  let verified = false;
+  async function inspectTab(item) {
+    const pages = await cdp.pages();
+    if (!pages.some(p=>p.id===page.id && p.url===href)) return 'blocked';
+    const pg = pages.find(p=>p.id===item.id);
+    if (!pg || !pg.url || pg.url==='about:blank') return item.origin ? 'blocked' : 'opening';
+    const stage = item.routes.indexOf(pg.url);
+    if (stage<item.stage || (item.locked && pg.url!==item.url)) return 'blocked';
+    const allowed = item.locked ? [] : item.routes.slice(item.stage);
+    const args = [pg.url,task.title.trim(),!item.selected,item.editor,allowed,item.origin,stage,articleId,expectedImages];
+    const report = await cdp.evaluate(pg,'({state:('+inspect.toString()+')(...'+JSON.stringify(args)+'),origin:performance.timeOrigin})',3500);
+    if (report?.state==='opening') return 'opening';
+    if (report?.state==='blocked') return 'blocked';
+    if (!report || !Number.isFinite(report.origin) || report.origin<=0) return 'blocked';
+    item.origin = report.origin;
+    if (report.state!=='aligning') {
+      item.page=pg;
+      item.url=pg.url;
+      item.stage=stage;
+    }
+    if (report.state==='selected' || report.state==='ready') item.selected=true;
+    return report.state;
+  }
+  async function review(url, editor) {
+    const before = new Set((await cdp.pages()).map(p => p.id));
+    const id = await cdp.openTab(url);
+    if (!id || before.has(id)) return null;
+    const item = {id,url,editor,routes:editor?[href]:routes,stage:0};
+    opened.push(item);
+    let stable;
+    const until = Date.now()+30000;
+    for (let n=0;n<60 && Date.now()<until;n++) {
+      await sleep(500);
+      const status = await inspectTab(item);
+      if (status==='blocked') return null;
+      if (status==='ready' && stable===item.url) {
+        item.locked=true;
+        return item;
+      }
+      stable=status==='ready'?item.url:null;
+    }
+    return null;
+  }
+  try {
+    onStep('正在百家号作品管理的草稿列表核对本次标题和编号…');
+    const listing = await review(list,false);
+    if (!listing) return failed;
+    const copy = await review(href,true);
+    if (!copy) return failed;
+    const proof = await cdp.evaluate(copy.page, PF.readbackExpr(delivered,rule,{pictures,href}),10000);
+    if (!proof?.verified || await inspectTab(copy)!=='ready' || await inspectTab(listing)!=='ready') return failed;
+    const current = await findDraftTab(task);
+    if (current?.id!==page.id || current.url!==href) return failed;
+    const status = await cdp.evaluate(current,require('./drafts').draftExpr('baijiahao','check',baseline),4000);
+    if (!status?.clicked || !['waiting','saved'].includes(status.state)) return failed;
+    const final = await cdp.evaluate(current,read,10000);
+    if (!final?.verified) return failed;
+    verified = true;
+    return {ok:true,layoutWarning:[...new Set([proof.layoutWarning,final.layoutWarning].filter(Boolean))].join('，'),
+      detail:'已在百家号作品管理核对草稿，并独立回读同编号文章的标题和正文，请手动发布'};
+  } catch (_) { return failed; }
+  finally {
+    for (const {id,url,editor} of opened) {
+      try {
+        if ((verified || !editor) && (await cdp.pages()).some(pg=>pg.id===id && pg.url===url)) await cdp.closeTab(id);
+      } catch (_) {}
+    }
+    try {
+      if ((await cdp.pages()).some(pg=>pg.id===page.id && pg.url===href)) await cdp.activate(page.id);
+    } catch (_) {}
+  }
+}
+
 async function savePlatformDraft(task, page, rule, baseline, onStep, delivered = task) {
   const { draftExpr } = require('./drafts');
   const current = async () => {
@@ -2228,7 +2445,8 @@ async function savePlatformDraft(task, page, rule, baseline, onStep, delivered =
     return target;
   };
   onStep('核对本次稿件与平台保存状态…');
-  const check = await cdp.evaluate(await current(), PF.readbackExpr(delivered,rule), 12000);
+  const read = PF.readbackExpr(delivered,rule,{href:page.url,id:baseline.id,capturePictures:true});
+  const check = await cdp.evaluate(await current(), read, 12000);
   if (check?.verified !== true) return {ok:false,reason:(check?.reason || '正文或标题回读异常') + '。请在原页面核对后手动保存'};
   // 点击与查询严格分离。未收到回执时只读查询，不能重复点击。
   let result = await cdp.evaluate(await current(),draftExpr(task.platform,'save',baseline),6500);
@@ -2240,7 +2458,7 @@ async function savePlatformDraft(task, page, rule, baseline, onStep, delivered =
       result = await cdp.evaluate(await current(),draftExpr(task.platform,'check',baseline),4000);
       if (result?.state !== 'waiting' || result.clicked !== false) break;
       if (result.awaitingIdle) continue;
-      const fresh = await cdp.evaluate(await current(),PF.readbackExpr(delivered,rule),12000);
+      const fresh = await cdp.evaluate(await current(),read,12000);
       if (!fresh?.verified) return {ok:false,reason:'百家号等待期间稿件已变化，未点击存草稿'};
       result = await cdp.evaluate(await current(),draftExpr(task.platform,'save',baseline),6500);
       if (!result?.awaitingIdle || result.clicked !== false) break;
@@ -2258,7 +2476,7 @@ async function savePlatformDraft(task, page, rule, baseline, onStep, delivered =
       if (result?.state !== 'waiting' || result.clicked !== false) break;
       if (result.awaitingControl === true || (task.platform === 'baijiahao' && result.awaitingIdle === true)) continue;
       if (result.controlReady !== true || Date.now() >= deadline) break;
-      const fresh = await cdp.evaluate(await current(),PF.readbackExpr(delivered,rule),6000);
+      const fresh = await cdp.evaluate(await current(),read,6000);
       if (fresh?.verified !== true) return {ok:false,reason:'等待存稿期间标题或正文已变化，未点击存草稿'};
       const target = await current();
       if (Date.now() >= deadline) break;
@@ -2278,9 +2496,12 @@ async function savePlatformDraft(task, page, rule, baseline, onStep, delivered =
     }
     result = await cdp.evaluate(target,draftExpr(task.platform,'check',baseline),4000);
     if (result?.state === 'waiting' && ((zhihu && n % 4 === 3) || (task.platform==='smzdm' && n===15))) {
-      const cloud = await confirmEditorDraft(task,page,rule,baseline,onStep);
+      const cloud = await confirmEditorDraft(task,page,rule,baseline,onStep,delivered,check.pictures);
       if (cloud) return cloud;
     }
+  }
+  if (task.platform === 'baijiahao' && result?.state === 'waiting' && result.clicked) {
+    return confirmBaijiahaoDraft(task,page,rule,baseline,onStep,delivered,read,check.pictures);
   }
   if (task.platform === 'wechat' && result?.state === 'waiting' && result.clicked && result.wechatCreated) {
     onStep('正在微信草稿箱核对本次草稿编号和标题…');
@@ -2293,8 +2514,13 @@ async function savePlatformDraft(task, page, rule, baseline, onStep, delivered =
       result = {state:'saved',reason:'已在微信草稿箱核对本次草稿编号和标题，请手动发布'};
     }
   }
+  // 知乎可能在仅有正文的首次保存后立即返回成功，标题必须从云端另页读回。
+  if (zhihu && page.url==='https://zhuanlan.zhihu.com/write' && result?.state==='saved') {
+    const cloud=await confirmEditorDraft(task,page,rule,baseline,onStep,delivered,check.pictures);
+    return cloud || {ok:false,reason:'知乎提示已保存，但未核实云端标题与正文，请重开草稿查看'};
+  }
   if (result?.state === 'saved') {
-    const final = await cdp.evaluate(await current(), PF.readbackExpr(delivered,rule), 12000);
+    const final = await cdp.evaluate(await current(), read, 12000);
     if (final?.verified !== true) return {ok:false,reason:'平台返回保存提示，但最终稿件未能核对。请到草稿箱检查标题和正文'};
     return {ok:true,layoutWarning:final.layoutWarning,detail:result.reason || '平台已确认存稿，请手动发布'};
   }
@@ -2327,18 +2553,17 @@ async function fillOne(task, opts) {
   }
   if (!page) return { ok: false, reason: protectExisting ? '补填时未找到创作页，请打开空白编辑页后手动重试' : '该平台创作页还没在浏览端打开' };
 
+  if (!sameDraftPlatform(page,task.platform)) return {ok:false,reason:'未找到正式平台编辑页，未写入'};
   const rule = mergedRule(task.platform);
   const drafting = task.delivery === 'draft';
   let pendingDocument;
   if (drafting || protectExisting) {
     onStep('检查空白编辑页，保护已有稿件…');
     page = await selectDraftEditor(task,page,rule,allowAutoOpen,onStep);
-    if (protectExisting) {
-      // 页面可能在准备配图时原址刷新。只允许在预检过的同一份文档中补填。
-      pendingDocument = await cdp.evaluate(page, 'performance.timeOrigin', 3000);
-      if (!Number.isFinite(pendingDocument) || pendingDocument <= 0)
-        return {ok:false,reason:'无法确认补填页面，未写入'};
-    }
+    // 上传配图期间，即使原址刷新也必须重新预检，不能沿用旧的空白检查。
+    pendingDocument = await cdp.evaluate(page, 'performance.timeOrigin', 3000);
+    if (!Number.isFinite(pendingDocument) || pendingDocument <= 0)
+      return {ok:false,reason:'无法确认编辑页面，未写入'};
     // 后台标签的编辑器和图片可能不渲染，平台也可能只保存标题。
     if (drafting && page.url.startsWith('https:') && await cdp.activate(page.id) === false)
       return {ok:false,reason:'无法激活本次草稿页，未写入'};
@@ -2361,6 +2586,7 @@ async function fillOne(task, opts) {
     catch (e) { return { ok:false, reason:'知乎编辑页准备失败：' + e.message }; }
   }
 
+  if (!sameDraftPlatform(page,task.platform)) return {ok:false,reason:'创作页与目标平台不符，未写入'};
   const extraDetail = [];
   if (autoOpenedNote) extraDetail.push(autoOpenedNote);
   let fillTask = task;
@@ -2460,7 +2686,7 @@ async function fillOne(task, opts) {
     if (!fields || fields.error) return { ok:false, reason:(fields?.error || '无法核对编辑器') + '。未写入内容' };
     if (drafting || protectExisting) {
       const current = (await cdp.pages()).find(p => p.id === page.id);
-      if (!sameDraftPlatform(current,task.platform) || (protectExisting && current.url !== page.url))
+      if (!sameDraftPlatform(current,task.platform) || current.url !== page.url)
         return {ok:false,reason:'目标页面已切换，未写入'};
       const safe = await cdp.evaluate(page, require('./draft_guard').guardExpr(task,rule),5000);
       if (!safe?.empty) return {ok:false,reason:safe?.reason || '不能确认空白稿件，未写入'};
@@ -2481,12 +2707,14 @@ async function fillOne(task, opts) {
       save(F_STORE,store);
     }
     for (const [key,ref] of draftTabs) if (ref.id === page.id) draftTabs.delete(key);
-    if (drafting) {
-      draftTabs.set(task.id,{task,id:page.id});
+    const binding = {task,id:page.id};
+    if (task.id) {
+      draftTabs.set(task.id,binding);
       if (draftTabs.size > 300) draftTabs.delete(draftTabs.keys().next().value);
     }
     onStep(task.platform === 'wechat' ? '正在写入并核对公众号正文，通过后填写标题…' : '正在写入标题与排版正文…');
-    const r = await cdp.evaluate(page, PF.fillExpr(fillTask, rule, pendingDocument), 90000);
+    const documentBinding = {href:page.url,id:session?.id,captureIdentity:!drafting};
+    const r = await cdp.evaluate(page, PF.fillExpr(fillTask, rule, pendingDocument, documentBinding), 90000);
     if (!r) return { ok: false, reason: '页面没有返回结果，请核对编辑页' };
     if (r.reason) {
       const reason = r.wechatBlocked ? r.reason : '排版核对未通过：' + r.reason + '。请到平台编辑页核对，未执行发布';
@@ -2519,15 +2747,23 @@ async function fillOne(task, opts) {
     }
     let filled = r.filled || 0;
     let coverPending = !!task.coverFile && !firstCover;
+    if (!drafting) binding.fingerprint = identityHash(r.url,r.identity);
+    if (drafting && coverPending) {
+      const checked = await cdp.evaluate(page,PF.readbackExpr(fillTask,rule,documentBinding),12000);
+      if (!checked?.verified) return {ok:false,reason:'上传封面前编辑页或稿件已变化，已停止操作，请核对原页'};
+    }
     if (coverPending && protectExisting) {
       // 标题和正文为空不代表封面为空。补填不调用可能替换旧图的封面控件。
       detail.push('补填未操作封面，请在平台核对并手动选择');
+    } else if (coverPending && !drafting && !await verifiedTaskTab(task)) {
+      detail.push('未能核实原编辑页，封面未上传，请手动核对');
     } else if (coverPending) {
       const cov = IMP.resolveCoverFile(DATA, task.coverFile) || IMP.resolveMediaFile(DATA, task.coverFile);
       if (cov) {
         try {
           const cf = await uploadCoverForPlatform(page, task.platform, cov, rule, onStep, blankCoverDoc);
           if (cf && cf.ok) {
+            binding.verifyCover = cf.verify;
             coverPending = false;
             filled++;
             detail.push(cf.detail || '封面：已自动填入');
@@ -2543,13 +2779,14 @@ async function fillOne(task, opts) {
     }
     if (drafting) {
       task.filledAt = Date.now();
-      const saved = await savePlatformDraft(task,page,rule,session,onStep,visualDraft ? fillTask : task);
+      const saved = await savePlatformDraft(task,page,rule,session,onStep,fillTask);
       if (!saved.ok) return {ok:false,filled,reason:[saved.reason,...detail].join('；')};
       const checks = [saved.layoutWarning && '排版', coverPending && '封面'].filter(Boolean);
       const warning = checks.length ? checks.join('和') + '待核对' + (saved.layoutWarning ? '，' + saved.layoutWarning : '') : '';
       return {ok:true,draftSaved:true,filled,detail:[warning,saved.detail,...detail].filter(Boolean).join('；')};
     }
-    if (filled > 0) return { ok: true, filled: filled, detail: detail.join('；') };
+    if (task.coverFile) task.coverVerified = !coverPending && typeof binding.verifyCover === 'function';
+    if (filled > 0) return { ok:true,filled,detail:detail.join('；') };
     return { ok: false, reason: detail.join('；') || '没有找到可写入的输入框' };
   } catch (e) { return { ok: false, reason: drafting ? '未能确认平台存稿，请核对原页面和草稿箱' : '页面脚本执行失败: ' + e.message }; }
   finally {
@@ -2594,11 +2831,9 @@ async function attemptFill(task, opts) {
   }
   task.updatedAt = Date.now();
   save(F_STORE, store);
-  if (task.delivery === 'draft') {
-    const binding = draftTabs.get(task.id);
-    if (binding?.task === task) {
-      binding.fingerprint = await findDraftTab(task).then(pg=>draftPageFingerprint(pg,task)).catch(()=>null);
-    }
+  const binding = draftTabs.get(task.id);
+  if (binding?.task === task && task.delivery === 'draft') {
+    binding.fingerprint = await findDraftTab(task).then(pg=>draftPageFingerprint(pg,task)).catch(()=>null);
   }
   return r;
 }
@@ -2664,7 +2899,7 @@ function prepareIncoming(b) {
       if (prior && (b.tasksRevision!==tasksRevision || !Array.isArray(b.confirmedCopies) || !b.confirmedCopies.includes(prior.id)))
         copies.push(prior.id);
     }
-    for (const key of ['draftSavedAt','manualDraftAt','previousStatus','publishedAt','publishSteps']) delete t[key];
+    for (const key of ['draftSavedAt','manualDraftAt','previousStatus','publishedAt','publishSteps','coverVerified']) delete t[key];
     t.status = 'pending';
     t.createdAt = t.createdAt || Date.now();
     t.note = QUEUED_NOTE;
@@ -2733,12 +2968,20 @@ async function runPush(tasks, autoOpen, job, actor) {
    信号就记「待核对」，不假装成功。 */
 function publishSeq(key) { const r = rules[key] || {}; return Array.isArray(r.publish) ? r.publish : []; }
 
+async function verifiedCover(task) {
+  const binding = draftTabs.get(task.id);
+  return task.coverVerified === true && binding?.task === task &&
+    typeof binding.verifyCover === 'function' && await binding.verifyCover().catch(()=>false);
+}
+
 async function publishOne(task) {
   if (manualOnly(task)) return {ok:false,reason:'已设为存草稿，请手动发布'};
   const seq = publishSeq(task.platform);
   if (!seq.length) return { ok: false, reason: '还没校准这个平台的发布按钮（设置页点「+ 点选发布按钮」）' };
-  const page = await pageFor(task.platform, true);
-  if (!page) return { ok: false, reason: '该平台创作页没在浏览端打开' };
+  if (task.coverFile && !await verifiedCover(task))
+    return {ok:false,reason:'指定封面尚未核实，已阻止发布。请在原编辑页核对封面'};
+  const page = await verifiedTaskTab(task);
+  if (!page) return { ok:false, reason:'原编辑页、标题或正文已变化，已阻止发布，请核对稿件' };
   const before = page.url || '';
   let baseline = { okSeen: [], badSeen: [] };
   try { baseline = await cdp.evaluate(page, PF.PAGE_BASELINE_EXPR, 6000); }
@@ -2755,6 +2998,8 @@ async function publishOne(task) {
     const check = await cdp.evaluate(page, PF.readbackExpr(task, mergedRule(task.platform)), 12000);
     if (check?.verified !== true) return { ok:false, reason:'发布前正文核对未通过：' + (check?.reason || '正文无法回读') + '。请到平台核对，已阻止发布' };
   } catch (e) { return { ok:false, reason:'无法回读正文，已阻止发布，请核对平台页面' }; }
+  if (task.coverFile && !await verifiedCover(task))
+    return {ok:false,reason:'指定封面已变化或无法回读，已阻止发布。请在原编辑页核对封面'};
   if (manualOnly(task) || store.settings.allowPublish !== true) return { ok:false, reason:'发布开关已关闭或已改为手动发布' };
   // 先持久化不确定状态。即使页面在点击后断开，也不能自动再次发送。
   task.status = 'publish_unknown';
@@ -2835,8 +3080,9 @@ function isAllowedRequest(req) {
 
 // 只记录已定义的操作名称，不把请求体、稿件内容、账号链接或 URL 查询参数放入日志。
 const auditRoutes = new Map(Object.entries({
+  '/api/demo/rehearse':'本机自检 · 模拟存稿',
   '/api/backups/now':'创建备份','/api/backups/restore':'恢复备份','/api/backup/import':'导入备份',
-  '/api/media/cleanup':'清理素材','/api/store':'保存稿件库或工作台设置','/api/task-status':'标记已发或撤销标记',
+  '/api/media/cleanup':'移入图片回收站','/api/media/restore':'恢复回收站图片','/api/media/purge':'清理过期图片','/api/store':'保存稿件库或工作台设置','/api/task-status':'标记已发或撤销标记',
   '/api/task-focus':'定位平台草稿','/api/tasks/clear':'清空分发台账','/api/fill-pending':'重试填入',
   '/api/accounts/manual':'编辑平台账号信息','/api/rules':'保存平台校准','/api/rules/reset':'重置平台校准',
   '/api/rules/publish':'设置发布操作','/api/tasks':'提交推送请求','/api/tasks/start':'提交分发任务',
@@ -2909,8 +3155,7 @@ const SELFTEST_HTML = '<!doctype html><meta charset="utf-8"><title>稿流自测�
   '<label>正文</label><div id="editor" contenteditable="true" data-placeholder="正文"></div>' +
   '<div class="fans-bar" style="margin-top:18px;color:#666">粉丝 12.8万　关注 36</div>';
 
-/* 自检创作页：明确标注「不是真实平台」，用来在不登录的情况下把
-   打开页面 → 账号同步 → 字段校准 → 推送 → 自动填表 整条链路真跑一遍。 */
+/* 本机模拟编辑器只供自检，正式任务不能选择此标签。 */
 function demoHtml(key) {
   const pl = PF.pBy(key) || { name: key };
   const works = ['自检演示：一篇旧稿', '自检演示：第二篇旧稿', '自检演示：第三篇旧稿'];
@@ -2924,7 +3169,7 @@ function demoHtml(key) {
     '.m{color:#888;font-size:12px}h3{font-size:13px;margin:0;font-weight:500}' +
     '.pb{background:#0f7a5a;color:#fff;border:0;border-radius:6px;padding:9px 22px;font-size:13px;cursor:pointer}' +
     '.pb.alt{background:#fff;color:#0f7a5a;border:1px solid #0f7a5a}</style>' +
-    '<div class="bar">稿流自检创作页 · 这是本机模拟的「' + pl.name + '」编辑器，不是真实平台，仅用于验证分发链路是否可用</div>' +
+    '<div class="bar">稿流自检创作页 · 本机模拟「' + pl.name + '」编辑器，正式推送会前往真实平台</div>' +
     '<div class="wrap"><h1>创作中心</h1>' +
     '<div class="weui-desktop-account__nickname user-name AuthorInfo-name nickname" style="font-weight:600;margin:10px 0 4px">自检演示账号（' + pl.name + '）</div>' +
     '<div class="m">粉丝 27,538　关注 36　获赞 128,904</div>' +
@@ -2938,7 +3183,7 @@ function demoHtml(key) {
     '<div id="confirmBox" style="display:none;margin-top:14px;padding:14px;border:1px solid #eadfc4;background:#fffaf0;border-radius:8px">' +
     '<div style="margin-bottom:10px;font-size:13px">确认发表这篇文章？（本机模拟弹窗，用来验证「发布 → 二次确认」两步序列）</div>' +
     '<button id="btnConfirm" class="pb">确认发表</button></div>' +
-    '<div class="m" style="margin-top:14px">工作台推送任务后，标题与正文会出现在这里。上面的「发表 / 确认发表」是本机模拟按钮，只用于验证一键发布链路，不会发到任何真实平台。</div>' +
+    '<div class="m" style="margin-top:14px">请在设置中点「模拟存稿自检」。固定样稿只保留在当前页面，刷新后清空。此页所有按钮仅供本机模拟。</div>' +
     '</div>' +
     '<script>window.__glDemoPublished=false;' +
     'document.getElementById("coverFile").onchange=function(){var f=this.files&&this.files[0];document.getElementById("coverState").textContent=f?("已填入封面："+f.name):"";};' +
@@ -2946,6 +3191,48 @@ function demoHtml(key) {
     'document.getElementById("btnPublish").onclick=function(){document.getElementById("confirmBox").style.display="block";document.getElementById("pubState").textContent="等待确认…";};' +
     'document.getElementById("btnConfirm").onclick=function(){window.__glDemoPublished=true;document.getElementById("confirmBox").style.display="none";document.getElementById("pubState").textContent="发布成功（模拟）";};' +
     '</script>';
+}
+
+// 演练不接收稿件、封面或校准规则，也不调用入队、写台账、发布等正式流程。
+async function rehearseDemo(key) {
+  if (!['wechat','toutiao'].includes(key)) throw invalid('请选择公众号或头条自检创作页');
+  const url = 'http://127.0.0.1:' + PORT + '/__demo?platform=' + key;
+  const pages = (await cdp.pages()).filter(p => p.url === url);
+  if (pages.length !== 1) throw invalid('请先打开一个空白的本机自检创作页',409);
+  const page = pages[0];
+  const task = {platform:key, delivery:'draft', title:'稿流本机自检', body:'仅供模拟演练。',
+    bodyHtml:'<p>仅供模拟演练。</p>', rich:true};
+  const rule = {editorTitle:['#title'],editorBody:['#editor']};
+  const {draftExpr} = require('./drafts');
+  const evaluate = async expr => {
+    const guarded = '(location.href===' + JSON.stringify(url) + '&&!!document.querySelector("#btnSaveDraft"))?(' + expr + '):null';
+    const value = await cdp.evaluate(page,guarded,8000);
+    if (!value) throw invalid('模拟页已变化，请重新打开本机自检创作页',409);
+    return value;
+  };
+  const empty = await evaluate(require('./draft_guard').guardExpr(task,rule));
+  if (!empty.empty) throw invalid('自检页已有内容，请清除自检页后重新打开',409);
+  const session = await evaluate(draftExpr(key,'baseline'));
+  if (session.state !== 'ready') throw invalid('模拟编辑器还未准备好',409);
+  try {
+    const binding = {href:url,id:session.id};
+    const result = await evaluate(PF.fillExpr(task,rule,await evaluate('performance.timeOrigin'),binding));
+    const check = () => evaluate(PF.readbackExpr(task,rule,binding));
+    if (!result.bodyWritten || !result.titleWritten || !(await check()).verified)
+      throw invalid('模拟稿件未通过标题或正文核对',409);
+    let receipt = await evaluate(draftExpr(key,'save',session));
+    for (let i=0;i<8 && receipt.state==='waiting';i++) {
+      await sleep(250);
+      receipt = await evaluate(draftExpr(key,'check',session));
+    }
+    if (receipt.state!=='saved' || !(await check()).verified ||
+        !await evaluate('window.__glDemoDraft?.title===' + JSON.stringify(task.title) +
+          ' && window.__glDemoDraft.body===document.querySelector("#editor").innerHTML'))
+      throw invalid('未能核实模拟保存结果',409);
+    return {ok:true,demo:true,detail:'本机模拟存稿通过，未发送到真实平台，不计入分发台账'};
+  } finally {
+    await evaluate(draftExpr(key,'dispose',session)).catch(()=>{});
+  }
 }
 
 const server = http.createServer(async function (req, res) {
@@ -3029,42 +3316,19 @@ const server = http.createServer(async function (req, res) {
       res.setHeader('Cache-Control', 'private, no-store');
       return res.end(fs.readFileSync(med.filePath));
     }
-    if (p === '/api/media/stats' && (req.method === 'GET' || req.method === 'POST')) {
-      const b = req.method === 'POST' ? await body(req) : {};
-      const st = getMediaStats(b && Array.isArray(b.keepUrls) ? b.keepUrls : []);
-      return reply({
-        ok: true,
-        stats: {
-          totalCount: st.totalCount, totalBytes: st.totalBytes,
-          usedCount: st.usedCount, orphanCount: st.orphanCount, orphanBytes: st.orphanBytes,
-          media: st.media, covers: st.covers
-        }
-      });
+    if (p === '/api/media/keep' && req.method==='POST') {
+      const b=await body(req);
+      if (!Array.isArray(b.keepUrls)) throw invalid('缺少暂存图片清单');
+      recentDraftFiles(b.keepUrls);
+      return reply({ok:true});
     }
-    if (p === '/api/media/cleanup' && req.method === 'POST') {
-      const b = await body(req);
-      if (fillBusy) throw invalid('分发进行中，请稍后清理', 409);
-      checkRevision(b);
-      const st = getMediaStats(b && Array.isArray(b.keepUrls) ? b.keepUrls : []);
-      let removed = 0, freedBytes = 0;
-      for (const item of st._orphans) {
-        try {
-          fs.unlinkSync(item.path);
-          removed++;
-          freedBytes += item.size;
-        } catch (e) {}
-      }
-      const after = getMediaStats(b && Array.isArray(b.keepUrls) ? b.keepUrls : []);
-      return reply({
-        ok: true,
-        removed: removed,
-        freedBytes: freedBytes,
-        stats: {
-          totalCount: after.totalCount, totalBytes: after.totalBytes,
-          usedCount: after.usedCount, orphanCount: after.orphanCount, orphanBytes: after.orphanBytes,
-          media: after.media, covers: after.covers
-        }
-      });
+    if (p === '/api/media/stats' && (req.method === 'GET' || req.method === 'POST')) {
+      const b=req.method==='POST'?await body(req):{};
+      return reply({ok:true,stats:mediaPlan(Array.isArray(b.keepUrls)?b.keepUrls:[]).stats});
+    }
+    if (['/api/media/cleanup','/api/media/restore','/api/media/purge'].includes(p) && req.method==='POST') {
+      const b=await body(req);
+      return reply(changeMedia(p.split('/').pop(),b,Array.isArray(b.keepUrls)?b.keepUrls:[]));
     }
     if (p === '/api/backups' && req.method === 'GET') {
       return reply({ ok: true, backups: listBackups() });
@@ -3199,7 +3463,7 @@ const server = http.createServer(async function (req, res) {
       if (await cdp.reachable()) {
         try {
           const pages = await cdp.pages();
-          openKeys = Array.from(new Set(pages.map(function (pg) { return PF.matchPlatform(pg.url); }).filter(Boolean).map(function (x) { return x.key; })));
+          openKeys = Array.from(new Set(pages.map(pg => realPlatform(pg.url)?.key).filter(Boolean)));
         } catch (e) {}
       }
       const states = {};
@@ -3226,14 +3490,14 @@ const server = http.createServer(async function (req, res) {
       if (alive) {
         try {
           const pages = await cdp.pages(); tabs = pages.length;
-          platformTabs = pages.map(function (x) { return PF.matchPlatform(x.url); }).filter(Boolean).map(function (x) { return x.key; });
+          platformTabs = pages.map(pg=>realPlatform(pg.url)?.key).filter(Boolean);
         } catch (e) {}
       }
       const bks = listBackups();
       const activeJob = Array.from(pushJobs.values()).find(job => job.status === 'running');
       return reply({
         activeJob,
-        ok: true, service: true, version:'2.6.0', tasksRevision, busy:fillBusy, browser: alive, browserName: browserName, tabs: tabs,
+        ok: true, service: true, version:'2.7.0', tasksRevision, busy:fillBusy, browser: alive, browserName: browserName, tabs: tabs,
         dockerMode: DOCKER_MODE, vncPort: VNC_PORT, authEnabled: auth.enabled,
         vncProtected: !!VNC_PORT && auth.enabled,
         backupCount: bks.length, lastBackupAt: bks.length ? bks[0].mtime : 0,
@@ -3327,6 +3591,7 @@ const server = http.createServer(async function (req, res) {
       }
       const demo = u.searchParams.get('demo') === '1';
       const url = demo ? ('http://127.0.0.1:' + PORT + '/__demo?platform=' + key) : ((store.settings.urls && store.settings.urls[key]) || pl.url);
+      if (!demo && realPlatform(url)?.key !== key) throw invalid('请在设置中核对该平台的创作页地址');
       const exist = demo ? await cdp.findPage(pg => pg.url === url) : await pageFor(key, true);
       if (exist && (demo || !String(exist.url).includes('/__demo'))) { await cdp.activate(exist.id); return reply({ ok: true, reused: true }); }
       await cdp.openTab(url);
@@ -3334,6 +3599,10 @@ const server = http.createServer(async function (req, res) {
       return reply({ ok: true, opened: url, demo: demo });
     }
 
+    if (p === '/api/demo/rehearse' && req.method === 'POST') {
+      const {platform} = await body(req);
+      return reply(await withEditorLock(()=>rehearseDemo(platform)));
+    }
     if ((p === '/api/tasks/start' || p === '/api/tasks') && req.method === 'POST') {
       const b = await body(req, 36 * 1024 * 1024);
       const incoming = prepareIncoming(b);
@@ -3372,7 +3641,7 @@ const server = http.createServer(async function (req, res) {
       await syncAll();
       return reply({ ok: true, accounts: publicAccounts(), lastSync: lastSync });
     }
-    /* 自检结束后清场：关掉自检创作页、清掉演示账号与演示任务，不留假数据 */
+    /* 只清除自检创作页和演示账号，保留正式台账。 */
     if (p === '/api/demo/cleanup' && req.method === 'POST') {
       requireIdle();
       const pages = await cdp.pages();
@@ -3382,7 +3651,7 @@ const server = http.createServer(async function (req, res) {
         }
       }
       Object.keys(accounts).forEach(function (k) {
-        if ((accounts[k].url || '').indexOf('/__demo') >= 0) delete accounts[k];
+        if (accounts[k].demo || (accounts[k].url || '').indexOf('/__demo') >= 0) delete accounts[k];
       });
       save(F_ACCOUNTS, accounts);
       return reply({ ok: true, accounts: publicAccounts(), tasks: store.tasks });
@@ -3407,6 +3676,14 @@ const server = http.createServer(async function (req, res) {
       if (!Array.isArray(ids) || !ids.length) throw invalid('没有待发布的任务');
       const results = await withEditorLock(async () => {
         const out = [];
+        if (!single) {
+          // 开始第一篇前先查整批指定封面。排队期间仍可能换图，逐项发布前还会复核。
+          for (const id of new Set(ids)) {
+            const t = store.tasks.find(x=>x.id===id);
+            if (t?.coverFile && !manualOnly(t) && (!await verifiedCover(t) || !await verifiedTaskTab(t)))
+              throw invalid('有指定封面未通过核对，已停止整批发布，请检查原编辑页',409);
+          }
+        }
         for (const id of new Set(ids)) {
           const t = store.tasks.find(x => x.id === id);
           if (!t || manualOnly(t) || t.status !== 'filled' || !store.settings.allowPublish) {

@@ -115,6 +115,18 @@ def run():
         ev('document.querySelector(".word-count-holder div").innerText="保存中"')
         assert not ev(s['check']).get('awaitingIdle')
         check('点过存草稿不重复触发',s,'waiting',1)
+        ev('document.querySelector(".word-count-holder div").innerText="已保存"')
+        check('点击后百家号页脚缓存仍不是入箱回执',s,'waiting',1,'check')
+        ev('document.querySelector(".word-count-holder div").innerText="草稿保存成功"')
+        check('百家号页脚即使与入箱回执同文也不可确认',s,'waiting',1,'check')
+        for text in ['已保存','保存成功','已自动保存','草稿已保存','草稿已自动保存','已保存至本地']:
+            ev('document.body.insertAdjacentHTML("beforeend","<span role=status>"+'+json.dumps(text)+'+"</span>")')
+            check('百家号通用提示不可确认 '+text,s,'waiting',1,'check')
+        for text in ['已存入草稿箱','已保存至草稿箱','保存草稿成功','存草稿成功','草稿保存成功']:
+            s=init('<button>存草稿</button>'+status,'baijiahao')
+            check('百家号须有明确存稿动作',s,'waiting',1)
+            ev('draftState.textContent='+json.dumps(text))
+            check('百家号明确入箱回执 '+text,s,'saved',1,'check')
         s=init('<div class="foot-main"><span class="status">草稿将自动保存</span></div>','smzdm')
         check('值得买将自动保存不能确认',s,'waiting')
         ev('document.querySelector(".foot-main .status").innerText="草稿已保存"+String.fromCharCode(10)+new Date().toTimeString().slice(0,5)')

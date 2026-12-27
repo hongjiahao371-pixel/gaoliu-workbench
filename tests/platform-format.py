@@ -98,6 +98,16 @@ def run():
               expected="加粗",speed=0.25)
         check("正文仅依赖视觉样式时全被过滤",accept+"el.firstChild.removeAttribute('style')",
               task={**article,"bodyHtml":'<p style="font-size:19px">正常正文</p>'},expected="内联排版")
+        check("行内命令被压缩",accept+"el.querySelector('code').textContent='gitstatus'",
+              task={**article,"bodyHtml":'<p>打开 Finder，输入 <code>git status</code></p>'},expected="行内代码")
+        check("行内代码拆标签保留空格",accept+"el.querySelector('code').outerHTML='<span>git</span>&nbsp;<span>status</span>'",
+              task={**article,"bodyHtml":'<p>打开 Finder，输入 <code>git status</code></p>'})
+        check("行内代码空格个数变化",accept+"el.querySelector('code').textContent='git status'",
+              task={**article,"bodyHtml":'<p><code>git  status</code></p>'},expected="行内代码")
+        check("英文单词被拼为一个词",accept+"el.firstChild.textContent='HelloWorld'",
+              task={**article,'bodyHtml':'<p>Hello World</p>'},expected="空格")
+        check("正文折叠空白和换行",accept+"el.firstChild.innerHTML='  <span>Hello</span>&nbsp; World '",
+              task={**article,'bodyHtml':'<p>Hello World</p>'})
         check("图片被过滤",accept+"el.querySelector('img').remove()",
               task={**article,"bodyHtml":article["bodyHtml"]+'<img src="https://example.invalid/i">'},expected="配图")
         check("重复图片也要逐张保留",accept,task={**article,"bodyHtml":article["bodyHtml"]+
@@ -238,6 +248,64 @@ def run():
             assert "不一致" in page.evaluate(read)["reason"]
             page.evaluate("editor.querySelector('img').remove()")
             assert "有效配图" in page.evaluate(read)["reason"]
+        page.route("https://example.invalid/second.gif",lambda r:r.fulfill(content_type="image/gif",body=gif))
+        other=img.replace("test.gif","second.gif")
+        for platform in ["wechat","zhihu","toutiao","xiaoheihe","baijiahao"]:
+            source="<p>甲</p>"+img+other+"<p>乙</p>"
+            task={**article,"platform":platform,"delivery":"draft","bodyHtml":source}
+            read=node("console.log(JSON.stringify(P.readbackExpr(input, "+json.dumps(rule)+")))",task)
+            for label,html,result in [
+                ("同图",source,True),
+                ("位置","<p>甲</p><p>乙</p>"+img+other,False),
+                ("顺序","<p>甲</p>"+other+img+"<p>乙</p>",False),
+                ("重复",source.replace('second.gif','test.gif'),False),
+                ("仅延迟地址",source.replace(' src=',' data-src='),False),
+                ("尚未加载",source,False),
+            ]:
+                page.set_content(blank)
+                page.fill('#title',task['title'])
+                page.evaluate('(html)=>editor.innerHTML=html',html)
+                if label!='仅延迟地址':
+                    page.evaluate('()=>Promise.all([...editor.querySelectorAll("img")].map(i=>i.decode()))')
+                if label=='尚未加载':
+                    page.evaluate("Object.defineProperty(editor.querySelector('img'),'complete',{value:false})")
+                proof=page.evaluate(read)
+                assert proof.get('verified')==result,(label,platform,proof)
+                cases.append(platform+label)
+            page.set_content(blank)
+            page.fill('#title',task['title'])
+            page.evaluate('(html)=>editor.innerHTML=html',source)
+            page.evaluate('()=>Promise.all([...editor.querySelectorAll("img")].map(i=>i.decode()))')
+            # A platform CDN may rename all files. Don't equate a changed URL to proof of a wrong image.
+            renamed=node("console.log(JSON.stringify(P.readbackExpr(input, "+json.dumps(rule)+")))",
+                         {**task,'bodyHtml':source.replace("https://example.invalid","/api/media")})
+            proof=page.evaluate(renamed)
+            assert proof['verified'] and '核对' in proof['layoutWarning'],proof
+            cases.append(platform+' 配图已转存')
+        # 原页及重开页都发生过图床转存。位置相同、宽高相同也不能漏掉已知图片互换。
+        demo='http://127.0.0.1:8790/__demo?platform=toutiao'
+        page.route(demo,lambda r:r.fulfill(content_type='text/html',body='<body>'))
+        page.goto(demo)
+        local={**task,'platform':'toutiao','bodyHtml':source.replace("https://example.invalid","/api/media")}
+        def read_images(html,binding):
+            page.set_content(blank)
+            page.fill('#title',local['title'])
+            page.evaluate('(html)=>editor.innerHTML=html',html)
+            page.evaluate('()=>Promise.all([...editor.querySelectorAll("img")].map(i=>i.decode()))')
+            expr=node("console.log(JSON.stringify(P.readbackExpr(input.task,input.rule,input.binding)))",
+                      dict(task=local,rule=rule,binding=binding))
+            return page.evaluate(expr)
+        original=read_images(source,{'capturePictures':True})
+        assert original['verified'] and len(original['pictures'])==2 and len(original['pictures'][0]['key'])==64
+        assert 'https:' not in json.dumps(original['pictures'])
+        reference={'pictures':original['pictures']}
+        assert read_images(source,reference)['verified']
+        swapped=read_images("<p>甲</p>"+other+img+"<p>乙</p>",reference)
+        assert not swapped['verified'] and '顺序' in swapped['reason'],swapped
+        page.route("https://example.invalid/rehosted.gif",lambda r:r.fulfill(content_type="image/gif",body=gif))
+        changed=read_images(source.replace('second.gif','rehosted.gif'),reference)
+        assert changed['verified'] and '重开草稿' in changed['layoutWarning'],changed
+        cases.append('跨标签转存图片顺序核验')
         # 在真 Canvas 上记录绘制指令，并检查分片、隐藏副本、错图及缺图。
         page.evaluate("""()=>{
           const draw=CanvasRenderingContext2D.prototype.fillText;

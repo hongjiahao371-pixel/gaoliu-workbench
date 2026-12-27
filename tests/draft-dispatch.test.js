@@ -21,12 +21,12 @@ async function start(t, { settings = {}, tasks = [] } = {}) {
   fs.mkdirSync(data);
   const store = path.join(data, 'store.json');
   const disk = () => JSON.parse(fs.readFileSync(store, 'utf8')).tasks;
-  fs.writeFileSync(store, JSON.stringify({ docs:[], tasks, settings:{ allowPublish:true, ...settings } }));
+  fs.writeFileSync(store, JSON.stringify({ docs:[], tasks, settings:{ allowPublish:true,autoOpenOnPush:false, ...settings } }));
   fs.writeFileSync(path.join(data, 'rules.json'), JSON.stringify({ toutiao:{ publish:['#publish'] } }));
   const server = http.createServer();
   const calls = [], unexpected = [];
   const editor = {
-    empty:true, readback:{ verified:true }, save:{ state:'waiting', clicked:true },
+    empty:true, fingerprint:['测试正文',[],1234], readback:{ verified:true }, save:{ state:'waiting', clicked:true },
     check:{ state:'saved', reason:'平台已保存草稿' }
   };
   t.after(() => {
@@ -40,7 +40,7 @@ async function start(t, { settings = {}, tasks = [] } = {}) {
   await once(server, 'listening');
   const port = server.address().port;
   const base = 'http://127.0.0.1:' + port;
-  const tab = (key, id = 'tab-' + key) => ({ id, url:base + '/__demo?platform=' + key });
+  const tab = (key, id = 'tab-' + key) => ({ id, url:PF.pBy(key).url });
   const pages = [tab('toutiao'), tab('baijiahao'), tab('bilibili')];
   const record = (page, action) => {
     const platform = PF.matchPlatform(page.url)?.key;
@@ -54,9 +54,10 @@ async function start(t, { settings = {}, tasks = [] } = {}) {
     async activate(id) { record(pages.find(p => p.id === id), 'activate'); return true; }
     async openTab(url) { if (editor.newTab) return editor.newTab(url); unexpected.push('openTab'); }
     async evaluate(page, expr) {
-      if (expr === 'scrape') return null;
+      if (expr === 'scrape') return editor.scrape?.(page) || null;
       if (expr === 'fields') return {};
       if (expr === 'performance.timeOrigin') return 1234;
+      if (expr.startsWith('location.origin==="https://mp.toutiao.com"')) return 1234;
       if (expr.startsWith('window.__glMediaPool') || expr.startsWith('window["__glChunkTmp"]')) {
         if (expr.startsWith('window.__glMediaPool[')) {
           record(page,'media');
@@ -64,7 +65,7 @@ async function start(t, { settings = {}, tasks = [] } = {}) {
         }
         return true;
       }
-      if (expr.includes('function fingerprint(')) return editor.fingerprint;
+      if (expr.startsWith('(function editorIdentity(')) return editor.fingerprint;
       record(page, expr);
       switch (expr) {
         case 'guard': return editor.probe?.(page) || { empty:editor.empty, reason:editor.empty ? '' : '原稿未清空' };
@@ -72,7 +73,7 @@ async function start(t, { settings = {}, tasks = [] } = {}) {
         case 'dispose': return null;
         case 'fill':
           if (editor.fillFailure) return { bodyWritten:false, titleWritten:false, reason:'正文未核对' };
-          return { titleWritten:true, bodyWritten:true, filled:2, detail:['已填入编辑器'] };
+          return { titleWritten:true, bodyWritten:true, filled:2, detail:['已填入编辑器'],url:page.url,identity:editor.fingerprint };
         case 'readback': return editor.readbacks?.shift() || editor.readback;
         case 'save':
           if (editor.pause) await new Promise(resolve => { editor.resume = resolve; });
@@ -126,7 +127,7 @@ async function start(t, { settings = {}, tasks = [] } = {}) {
     return result;
   }
   const actions = key => calls.filter(c => !key || c.page === 'tab-' + key).map(c => c.action);
-  return { api, disk, editor, calls, actions, pages, tab, data };
+  return { api, disk, editor, calls, actions, pages, tab, data,base };
 }
 
 test('仅存草稿无需开启一键发布，先落盘待核对再写入，同一页面明确回执后才算保存', async t => {
@@ -291,6 +292,76 @@ test('混合队列逐平台区分草稿、只填入和未指定模式的旧客�
   assert.equal(actions('toutiao').filter(a => a === 'save').length, 1);
 });
 
+test('只开模拟页时正式任务和补填均不写入，自检不能伪装正式平台',async t=>{
+  const {api,pages,base,disk,calls}=await start(t);
+  const url=base+'/__demo?platform=toutiao';
+  pages.splice(0,pages.length,{id:'demo',url});
+  assert.deepEqual((await api('status')).platformTabs,[]);
+  const first=await api('tasks',{tasks:[sample()]});
+  assert.equal(first.tasks[0].status,'pending');
+  const fill=await api('tasks',{tasks:[{...sample('f'),delivery:'fill'}]});
+  await api('syncnow',{});
+  assert.equal((await api('fill-pending',{tasksRevision:fill.tasksRevision})).filled,0);
+  const {revision}=await api('store');
+  await api('store',{revision,settings:{urls:{toutiao:url}}});
+  await api('tasks',{tasks:[sample('b')],autoOpen:true});
+  assert.ok(disk().every(t=>t.status==='pending'));
+  assert.deepEqual(calls,[]);
+});
+
+test('正式账号不继承演示昵称、作品及粉丝，后续自检也不能覆盖已同步的正式账号',async t=>{
+  const {api,pages,base,editor,tab}=await start(t);
+  const demo={id:'demo',url:base+'/__demo?platform=toutiao'};
+  editor.scrape=page=>page.id==='demo'
+    ? {url:page.url,account:'自检演示',followers:'999',works:[{title:'本机固定样稿'}]}
+    : {url:page.url,loggedIn:true};
+  const sync=async()=> (await api('syncnow',{})).accounts.toutiao;
+  pages.splice(0,pages.length,demo);
+  assert.equal((await sync()).demo,true);
+  pages[0]=tab('toutiao');
+  const real=await sync();
+  assert.equal(real.demo,false);
+  assert.equal(real.followers,'');
+  assert.equal(real.account,'');
+  assert.deepEqual(real.works,[]);
+  pages[0]=demo;
+  assert.deepEqual(await sync(),real);
+  pages.length=0;
+  assert.deepEqual((await api('demo/cleanup',{})).accounts.toutiao,real);
+});
+
+test('混合标签时正式稿件只使用平台页，自动打开后也拒绝导航到模拟页',async t=>{
+  const {api,pages,base,editor,calls,actions}=await start(t);
+  const demo={id:'demo',url:base+'/__demo?platform=toutiao'};
+  pages.unshift(demo);
+  const result=await api('tasks',{tasks:[sample()]});
+  assert.equal(result.tasks[0].status,'draft_saved');
+  pages.splice(0,pages.length);
+  editor.newTab=()=>{pages.push(demo);return demo.id;};
+  const second=await api('tasks',{tasks:[sample('b')],autoOpen:true});
+  assert.equal(second.tasks[0].status,'pending');
+  assert.equal(actions().filter(a=>a==='save').length,1);
+  assert.ok(calls.every(c=>c.page==='tab-toutiao'));
+});
+
+test('仅填入也按原任务定位，关页、换稿、原址重载均不猜另一页',async t=>{
+  const {api,pages,tab,editor,calls}=await start(t);
+  const fill=id=>api('tasks',{tasks:[{...sample(id),delivery:'fill'}]});
+  await fill('a');
+  pages.unshift(tab('toutiao','other'));
+  await fill('b');
+  await api('task-focus',{id:'a'});
+  await api('task-focus',{id:'b'});
+  editor.fingerprint=['换稿',[],1234];
+  await api('task-focus',{id:'a'},409);
+  editor.fingerprint=['测试正文',[],5678];
+  await api('task-focus',{id:'a'},409);
+  pages.splice(1,1);
+  editor.fingerprint=['测试正文',[],1234];
+  await api('task-focus',{id:'a'},409);
+  assert.deepEqual(calls.filter(c=>c.action==='activate').map(c=>c.page),['tab-toutiao','other']);
+});
+
 test('目标页已有内容时不覆盖，不会因后台同步而重新填入草稿', async t => {
   const { api, disk, editor, actions } = await start(t);
   editor.empty = false;
@@ -377,18 +448,19 @@ test('草稿保存中保持编辑器锁，完成后可切回原标签；原标�
   editor.resume();
   assert.equal((await api('push-progress?jobId=' + jobId)).job.status, 'done');
   pages.unshift(tab('toutiao','other'));
+  const initialCalls = calls.length;
   assert.equal((await api('task-focus', { id:'a' })).ok, true);
   const index = pages.findIndex(p => p.id === 'tab-toutiao');
   const opened = [];
   editor.newTab = url => { opened.push(url); pages.push({ id:'draft-list', url }); return 'draft-list'; };
-  pages[index].url += '&article=other';
+  pages[index].url += '?article=other';
   assert.equal((await api('task-focus', { id:'a' })).draftList, true);
   pages[index].url = tab('baijiahao').url;
   assert.equal((await api('task-focus', { id:'a' })).draftList, true);
   pages.splice(index, 1);
   assert.equal((await api('task-focus', { id:'a' })).draftList, true);
   assert.deepEqual(opened, ['https://mp.toutiao.com/profile_v4/manage/draft']);
-  assert.deepEqual(calls.filter(c => c.action === 'activate').map(c => c.page), ['tab-toutiao','draft-list','draft-list']);
+  assert.deepEqual(calls.slice(initialCalls).filter(c => c.action === 'activate').map(c => c.page), ['tab-toutiao','draft-list','draft-list']);
 });
 
 test('同一网址的编辑器已更换文章，原稿定位退回该平台列表',async t=>{
@@ -457,10 +529,11 @@ for (const delivery of ['draft', 'fill']) {
     await api('tasks', { tasks:[{ ...sample('b'), delivery }] });
     assert.equal(disk()[0].status, delivery === 'draft' ? 'draft_saved' : 'filled');
     const opened = [];
+    const initialCalls = calls.length;
     editor.newTab = url => { opened.push(url); return 'draft-list'; };
     assert.equal((await api('task-focus', { id:'a' })).draftList, true);
     assert.deepEqual(opened, ['https://mp.toutiao.com/profile_v4/manage/draft']);
-    assert.ok(!calls.some(c => c.action === 'activate'));
+    assert.ok(!calls.slice(initialCalls).some(c => c.action === 'activate'));
     if (delivery === 'draft') assert.equal((await api('task-focus', { id:'b' })).ok, true);
   });
 }
@@ -576,7 +649,7 @@ test('新建页自动恢复已有稿件时保留旧稿，后续平台仍能继�
     if(pg.id==='new-yidian' && !reads++)return {empty:true};
     return {empty:false,reason:'平台正文已有内容或状态不明，已停止以免覆盖原稿'};
   };
-  await api('tasks',{tasks:[sample('a','yidian'),sample('b','toutiao')]});
+  await api('tasks',{tasks:[sample('a','yidian'),sample('b','toutiao')],autoOpen:true});
   assert.equal(reads,2);
   assert.equal(disk()[0].status,'pending');
   assert.match(disk()[0].note,/恢复了旧稿/);
@@ -596,7 +669,7 @@ test('原标签在聚焦前恢复旧稿时，上传图片和写入前即停止',
 test('封面缺失时保留草稿回执，突出待核对项，不触发重推', async t => {
   const { api, editor, disk, actions } = await start(t);
   for (const layoutWarning of ['', '加粗保留 2/3']) {
-    editor.readbacks = [{verified:true}, {verified:true,layoutWarning}];
+    editor.readbacks = [{verified:true}, {verified:true}, {verified:true,layoutWarning}];
     const task = {...sample(layoutWarning ? 'c' : 'b'),coverFile:'missing.png'};
     await api('tasks', {tasks:[task]});
     const result = disk()[0];
@@ -641,13 +714,14 @@ test('草稿需有平台回执才标记保存，同时保留最终排版提示',
   await api('publish', { id:'a', confirm:true }, 409);
 });
 
-test('知乎慢回执只查一次保存动作，不凭编辑地址判定成功',async t=>{
+test('知乎慢回执仅发一次保存动作，未分配编号不能确认标题',async t=>{
   const {api,disk,editor,pages,tab,actions}=await start(t);
   pages.push(tab('zhihu'));
   let polls=0;
   editor.onCheck=()=>++polls===24 ? {state:'saved'} : {state:'waiting'};
   await api('tasks',{tasks:[sample('a','zhihu')]});
-  assert.equal(disk()[0].status,'draft_saved');
+  assert.equal(disk()[0].status,'draft_unknown');
+  assert.match(disk()[0].note,/未核实云端标题/);
   assert.equal(actions().filter(x=>x==='save').length,1);
   assert.equal(polls,24);
 });

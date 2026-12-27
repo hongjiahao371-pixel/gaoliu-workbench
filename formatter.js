@@ -421,6 +421,67 @@
     return fence + (lang || '') + '\n' + text + '\n' + fence;
   }
 
+  // 独立配图、行内图、标题提取和一键排版共用同一语法。文件名可带配对括号，
+  // 反斜线转义的括号只是文件名字符。原来已编码的 %28 和 %29 不再编码。
+  function imageAt(text, pos) {
+    var prefix = /!\[((?:\\.|[^\[\]\\\r\n])*)\]\([ \t]*/y;
+    prefix.lastIndex = pos;
+    var m = prefix.exec(text);
+    if (!m) return null;
+    var i = prefix.lastIndex, angle = text[i] === '<';
+    if (angle) i++;
+    var start = i, depth = 0;
+    for (; i < text.length; i++) {
+      var ch = text[i];
+      if (ch === '\\' && /[()<>\\]/.test(text[i + 1])) { i++; continue; }
+      if (ch === '\n' || ch === '\r') return null;
+      if (angle) {
+        if (ch === '<') return null;
+        if (ch === '>') break;
+      } else if (ch === '(') {
+        if (++depth > 64) return null;
+      } else if (ch === ')') {
+        if (!depth) break;
+        depth--;
+      } else if (/\s/.test(ch)) break;
+    }
+    if (i === start || depth || (angle && text[i] !== '>')) return null;
+    var src = text.slice(start, i).replace(/\\([()<>\\])/g, '$1').replace(/ /g, '%20');
+    var tail = /(?:[ \t]+(?:"((?:\\.|[^"\\\r\n])*)"|'((?:\\.|[^'\\\r\n])*)'|\(([^()\r\n]*)\)))?[ \t]*\)/y;
+    tail.lastIndex = i + (angle ? 1 : 0);
+    var end = tail.exec(text);
+    if (!end) return null;
+    var image = { type:'img', alt:m[1].replace(/\\([\[\]\\])/g, '$1'), src:src };
+    // HTML 用解转义后的地址。导出 Markdown 时保留原先的括号转义和尖括号写法。
+    if (angle || src !== text.slice(start, i)) image.destination = text.slice(prefix.lastIndex, i + (angle ? 1 : 0));
+    var title = end[1] || end[2] || end[3];
+    if (title) image.title = title.replace(/\\(["'\\])/g, '$1');
+    return { block:image, end:tail.lastIndex };
+  }
+  function imageLine(line) {
+    var text = line.trim();
+    if (!text.startsWith('![')) return null;
+    var image = imageAt(text, 0);
+    return image && image.end === text.length ? image.block : null;
+  }
+  function replaceImages(text, replace) {
+    var start = 0, pos = 0, out = '';
+    while ((pos = text.indexOf('![', pos)) >= 0) {
+      var image = imageAt(text, pos);
+      if (!image) { pos += 2; continue; }
+      out += text.slice(start, pos) + replace(image.block, text.slice(pos, image.end));
+      start = pos = image.end;
+    }
+    return out + text.slice(start);
+  }
+  function imageMarkdown(alt, destination, title) {
+    var desc = title ? ' "' + title.replace(/["\\]/g, '\\$&') + '"' : '';
+    return '![' + alt.replace(/[\[\]\\]/g, '\\$&') + '](' + destination + desc + ')';
+  }
+  function listStart(b) {
+    return Number.isSafeInteger(b.start) && b.start >= 0 ? b.start : 1;
+  }
+
   function parseMarkdown(src) {
     var lines = String(src || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split('\n'), b = [], i = 0;
     while (i < lines.length) {
@@ -442,8 +503,8 @@
       if (hm) { b.push({ type: 'h', level: hm[1].length, text: hm[2].trim() }); i++; continue; }
 
       // 独立图片行
-      var im = line.match(/^\s*!\[([^\]]*)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)\s*$/);
-      if (im) { b.push({ type: 'img', alt: im[1] || im[3] || '', src: im[2] }); i++; continue; }
+      var im = imageLine(line);
+      if (im) { b.push(im); i++; continue; }
 
       // GFM 表格（当前行含 | 且下一行是分隔行）
       if (line.indexOf('|') >= 0 && i + 1 < lines.length && isTableSep(lines[i + 1])) {
@@ -483,7 +544,10 @@
             break;
           }
         }
-        b.push({ type: 'list', ordered: ordered, items: items });
+        var list = { type: 'list', ordered: ordered, items: items };
+        var first = ordered && parseInt(line, 10);
+        if (Number.isSafeInteger(first) && first !== 1) list.start = first;
+        b.push(list);
         continue;
       }
 
@@ -493,7 +557,8 @@
       while (
         i < lines.length && lines[i].trim() &&
         !codeFence.test(lines[i]) &&
-        !/^#{1,6}\s|^\s*>|^\s*(?:[-*+]|\d+\.)\s+|^\s*([-*_])\1{2,}\s*$|^\s*!\[[^\]]*\]\([^)]+\)\s*$/.test(lines[i]) &&
+        !/^#{1,6}\s|^\s*>|^\s*(?:[-*+]|\d+\.)\s+|^\s*([-*_])\1{2,}\s*$/.test(lines[i]) &&
+        !imageLine(lines[i]) &&
         !(lines[i].indexOf('|') >= 0 && i + 1 < lines.length && isTableSep(lines[i + 1]))
       ) {
         pa.push(lines[i]);
@@ -524,7 +589,7 @@
   }
 
   function inlineHtml(s, noLink, proxyPreview, theme, refs) {
-    var t = esc(s);
+    var t = String(s == null ? '' : s);
     var accent = (theme && theme.accent) || '#1d56b8';
     var strongStyle = (theme && theme.strong) || ('color:' + accent + ';font-weight:700');
     var codeBg = (theme && theme.softBg) || '#f2f4f3';
@@ -539,15 +604,17 @@
       var cBg = (theme && theme.isCustom) ? '#f1f5f9' : codeBg;
       var cFg = (theme && theme.isCustom) ? '#334155' : accent;
       var cBd = (theme && theme.isCustom) ? ';border:1px solid #e2e8f0' : '';
-      return hold('<code style="background:' + cBg + ';color:' + cFg + cBd + ';padding:1px 5px;border-radius:4px;font-family:ui-monospace,Consolas,monospace;font-size:0.88em">' + code + '</code>');
+      return hold('<code style="background:' + cBg + ';color:' + cFg + cBd + ';padding:1px 5px;border-radius:4px;font-family:ui-monospace,Consolas,monospace;font-size:0.88em">' + esc(code) + '</code>');
     });
-    t = t.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;.*?&quot;)?\)/g, function (m, a, u) {
-      u = decodeEntities(u);
+    t = replaceImages(t, function (image) {
+      var u = image.src, a = esc(image.alt);
       var isLocal = /^\/api\/(media|cover)\//.test(u) || /^data:image\//i.test(u);
       if (noLink && !proxyPreview && !isLocal && !/^https?:\/\//i.test(u)) return hold('［配图：' + (a || '') + '］');
       var imgSt = (theme && theme.img) || 'max-width:100%;border-radius:8px;display:block;margin:10px auto';
-      return hold('<img src="' + esc(imgSrcFor(u, proxyPreview)) + '"' + (theme && theme.editableMeta ? ' data-gl-role="inline-image"' : '') + ' alt="' + a + '" style="' + imgSt + '">');
+      var title = image.title ? ' title="' + esc(image.title) + '"' : '';
+      return hold('<img src="' + esc(imgSrcFor(u, proxyPreview)) + '"' + (theme && theme.editableMeta ? ' data-gl-role="inline-image"' : '') + ' alt="' + a + '"' + title + ' style="' + imgSt + '">');
     });
+    t = esc(t);
     t = t.replace(/\[([^\]]+)\]\(([^)]+)\)/g, function (m, a, u) {
       if (/^(?:javascript|data|vbscript):/i.test(decodeEntities(u).replace(/[\x00-\x20]/g, ''))) return a;
       // 链接文字中可能还包含前一轮保护的图片或行内代码，先取回内层内容。
@@ -585,7 +652,8 @@
 
   function inlinePlain(s, noLink, refs) {
     var t = String(s == null ? '' : s);
-    t = t.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, '$1').replace(/\[([^\]]+)\]\(([^)]+)\)/g, function (_, a, u) {
+    t = replaceImages(t, function (image) { return image.alt || image.title || ''; });
+    t = t.replace(/\[([^\]]+)\]\(([^)]+)\)/g, function (_, a, u) {
       if (noLink && refs && /^https?:\/\//i.test(u)) {
         var idx = pushLinkRef(refs, u, a);
         return a + '[' + idx + ']';
@@ -856,7 +924,9 @@
       '</span>' +
       '<span style="font-size:11px;font-weight:600;color:' + langColor + ';font-family:ui-monospace,Consolas,monospace;letter-spacing:0.5px">' + esc(lang) + '</span>' +
       '</div>';
-    var pre = '<pre style="margin:0;padding:13px 15px;background:' + preBg + ';color:' + preColor + ';overflow-x:auto;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,Consolas,Monaco,monospace;font-size:13px;line-height:1.65">' + esc(b.text) + '</pre>';
+    // HTML 解析器会主动去除紧跟 <pre> 的第一个换行，保留显式首行空行。
+    var content = (b.text.startsWith('\n') ? '<span></span>' : '') + esc(b.text);
+    var pre = '<pre style="margin:0;padding:13px 15px;background:' + preBg + ';color:' + preColor + ';overflow-x:auto;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,Consolas,Monaco,monospace;font-size:13px;line-height:1.65">' + content + '</pre>';
     return '<section style="margin:16px 0;border-radius:8px;overflow:hidden;border:1px solid ' + borderCol + ';box-shadow:0 3px 10px rgba(0,0,0,0.06)">' + bar + pre + '</section>';
   }
 
@@ -1026,10 +1096,10 @@
         case 'h': {
           // 防纯图片误被标记成标题（如 ### ![图片1](...)）
           var rawHTxt = String(b.text || '').trim();
-          var pureImgM = rawHTxt.match(/^!\[([^\]]*)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)$/);
+          var pureImgM = imageLine(rawHTxt);
           if (pureImgM) {
-            var pImgSrc = imgSrcFor(pureImgM[2], proxyPreview);
-            h += '<section style="margin:16px 0;text-align:center"><img src="' + esc(pImgSrc) + '" alt="' + esc(pureImgM[1] || '') + '" style="' + S.img + '"></section>';
+            var pImgSrc = imgSrcFor(pureImgM.src, proxyPreview);
+            h += '<section style="margin:16px 0;text-align:center"><img src="' + esc(pImgSrc) + '" alt="' + esc(pureImgM.alt) + '" style="' + S.img + '"></section>';
             break;
           }
           var lv = b.level <= 1 ? 2 : Math.min(4, b.level);
@@ -1078,16 +1148,17 @@
           break;
         }
         case 'list': {
+          var start = listStart(b);
           if (b.ordered && bp && bp.olZeroPad) {
             var mCol = bp.olMarkerColor || accent;
-            h += '<section' + (em ? ' data-gl-block="ol"' : '') + ' style="margin:12px 0">' + b.items.map(function (it, idx) {
-              var numStr = (idx + 1 < 10 ? '0' : '') + (idx + 1) + '.&nbsp;';
+            h += '<section' + (em ? ' data-gl-block="ol" data-gl-start="' + start + '"' : '') + ' style="margin:12px 0">' + b.items.map(function (it, idx) {
+              var numStr = (idx + start < 10 ? '0' : '') + (idx + start) + '.&nbsp;';
               return '<p' + (em ? ' data-gl-role="li"' : '') + ' style="' + typoPrefix + 'margin:0 0 8px;padding-left:24px;text-indent:-24px"><span' + (em ? ' data-gl-role="marker" contenteditable="false"' : '') + ' style="color:' + mCol + ';font-weight:700">' + numStr + '</span>' + (em ? '<span data-gl-role="item">' + inlineHtml(it, noLink, proxyPreview, S, refs) + '</span>' : inlineHtml(it, noLink, proxyPreview, S, refs)) + '</p>';
             }).join('') + '</section>';
             break;
           }
           var tag = b.ordered ? 'ol' : 'ul';
-          h += '<' + tag + ' style="' + typoPrefix + 'margin:0 0 15px;padding-left:22px;color:' + accent + '">' +
+          h += '<' + tag + (b.ordered && start !== 1 ? ' start="' + start + '"' : '') + ' style="' + typoPrefix + 'margin:0 0 15px;padding-left:22px;color:' + accent + '">' +
             b.items.map(function (it) {
               return '<li style="' + S.li + '"><span style="color:' + ink + '">' + inlineHtml(it, noLink, proxyPreview, S, refs) + '</span></li>';
             }).join('') + '</' + tag + '>';
@@ -1124,10 +1195,11 @@
           if (noLink && !proxyPreview && !opts.keepImages && !isRenderable) {
             h += '<p style="' + pNoIndent + '">［配图：' + esc(b.alt || '') + '］</p>';
           } else {
-            var cap = b.alt && !/^(image|img|图片|配图)(\s*\d+)?$/i.test(b.alt.trim())
-              ? '<p' + (em ? ' data-gl-role="figcaption"' : '') + ' style="' + (S.figcaption || 'text-align:center;font-size:12px;color:#8a9490;margin-top:6px') + '">' + esc(b.alt) + '</p>'
+            var caption = b.title || b.alt;
+            var cap = caption && !/^(image|img|图片|配图)(\s*\d+)?$/i.test(caption.trim())
+              ? '<p' + (em ? ' data-gl-role="figcaption"' : '') + ' style="' + (S.figcaption || 'text-align:center;font-size:12px;color:#8a9490;margin-top:6px') + '">' + esc(caption) + '</p>'
               : '';
-            h += '<section' + (em ? ' data-gl-block="img"' : '') + ' style="margin:16px 0;text-align:center"><img src="' + esc(imgSrcFor(b.src, proxyPreview)) + '"' + (em ? (' data-gl-src="' + esc(b.src || '') + '"') : '') + ' alt="' + esc(b.alt || '') + '" style="' + (S.img || 'max-width:100%;border-radius:8px;display:block;margin:0 auto') + '">' + cap + '</section>';
+            h += '<section' + (em ? ' data-gl-block="img"' : '') + ' style="margin:16px 0;text-align:center"><img src="' + esc(imgSrcFor(b.src, proxyPreview)) + '"' + (em ? (' data-gl-src="' + esc(b.src || '') + '"') : '') + ' alt="' + esc(b.alt || '') + '"' + (b.title ? ' title="' + esc(b.title) + '"' : '') + ' style="' + (S.img || 'max-width:100%;border-radius:8px;display:block;margin:0 auto') + '">' + cap + '</section>';
           }
           break;
         }
@@ -1180,7 +1252,7 @@
           break;
         case 'list':
           b.items.forEach(function (it, i) {
-            parts.push((b.ordered ? (i + 1) + '. ' : '· ') + inlinePlain(it, noLink, refs));
+            parts.push((b.ordered ? (i + listStart(b)) + '. ' : '· ') + inlinePlain(it, noLink, refs));
           });
           break;
         case 'table':
@@ -1195,7 +1267,7 @@
           parts.push(noLink && /https?:\/\//i.test(b.text) ? inlinePlain(b.text, true, refs) : b.text);
           break;
         case 'img':
-          parts.push('［配图：' + (b.alt || '') + '］');
+          parts.push('［配图：' + (b.title || b.alt || '') + '］');
           break;
         case 'hr':
           parts.push('');
@@ -1230,7 +1302,7 @@
           parts.push(b.text.split('\n').map(function (l) { return '> ' + l; }).join('\n'));
           break;
         case 'list':
-          parts.push(b.items.map(function (it, i) { return (b.ordered ? (i + 1) + '. ' : '- ') + it; }).join('\n'));
+          parts.push(b.items.map(function (it, i) { return (b.ordered ? (i + listStart(b)) + '. ' : '- ') + it; }).join('\n'));
           break;
         case 'code':
           parts.push(fencedCode(b.text, b.lang));
@@ -1250,7 +1322,7 @@
           break;
         }
         case 'img':
-          parts.push('![' + (b.alt || 'image') + '](' + b.src + ')');
+          parts.push(imageMarkdown(b.alt || (b.title ? '' : 'image'), b.destination || b.src, b.title));
           break;
         case 'hr':
           parts.push('---');
@@ -1298,7 +1370,7 @@
     var fallback = String(opt.fallback || '').trim();
     var unchanged = { title: known || fallback, raw: original };
     var lines = original.split('\n'), i = 0;
-    while (i < lines.length && (!lines[i].trim() || /^\s*!\[[^\]]*\]\(\S+\)\s*$/.test(lines[i]))) i++;
+    while (i < lines.length && (!lines[i].trim() || imageLine(lines[i]))) i++;
     if (i === lines.length || startsIndentedCode(lines[i])) return unchanged;
     var line = lines[i].trim();
     var heading = /^(#{1,6})[ \t　]+(.+)$/.exec(line);
@@ -1404,8 +1476,11 @@
   /* ================= 一键排版规整（盘古之白 + 空行规整） ================= */
   function formatInlineLine(line) {
     // 跳过图片、链接与行内代码片段，避免破坏 URL 和代码
-    var slots = [];
-    var masked = line.replace(/(`[^`]+`|!\[[^\]]*\]\([^)]+\)|\[[^\]]+\]\([^)]+\)|https?:\/\/[^\s)]+)/g, function (m) {
+    var slots = [], images = [];
+    var masked = replaceImages(line, function (_, raw) {
+      return '\uE002' + (images.push(raw) - 1) + '\uE003';
+    });
+    masked = masked.replace(/(`[^`]+`|\[[^\]]+\]\([^)]+\)|https?:\/\/[^\s)]+)/g, function (m) {
       slots.push(m);
       return '\uE000' + (slots.length - 1) + '\uE001';
     });
@@ -1419,6 +1494,7 @@
     masked = masked.replace(/([（【《「『])\s+/g, '$1');
     // 还原占位符
     masked = masked.replace(/\uE000(\d+)\uE001/g, function (_, idx) { return slots[Number(idx)]; });
+    masked = masked.replace(/\uE002(\d+)\uE003/g, function (m, idx) { return images[Number(idx)] || m; });
     return masked.replace(/[ \t]+$/g, '');
   }
 
@@ -1486,6 +1562,21 @@
     }
     return s;
   }
+  function preText(node, fromPreview) {
+    // 部分编辑器用每行一个 code 的结构。空节点也占一行，节点间用于 HTML 缩进的空白不算代码。
+    if (htmlTag(node) === 'pre') {
+      var rows = Array.from(node.childNodes).filter(function (child) {
+        return child.nodeType === 1 || (child.nodeType === 3 && child.nodeValue.trim());
+      });
+      if (rows.length > 1 && rows.every(function (row) { return htmlTag(row) === 'code'; })) {
+        return rows.map(function (row) {
+          return htmlText(row).replace(/\r\n?/g, '\n').replace(/\n$/, '');
+        }).join('\n');
+      }
+    }
+    var text = htmlText(node).replace(/\r\n?/g, '\n');
+    return fromPreview ? text : text.replace(/^\n|\n$/g, '');
+  }
   function htmlHeadingLevel(node, tag, block) {
     if (block === 'title' || htmlAttr(node, 'id') === 'activity-name') return 1;
     if (/^h[1-6]$/.test(block)) return Number(block[1]);
@@ -1505,8 +1596,9 @@
       try { src = decodeURIComponent(proxy[1]); } catch (e) {}
     }
     if (!src || /^(?:javascript:|vbscript:|data:(?!image\/)|data:image\/svg)/i.test(src.replace(/[\x00-\x20]/g, ''))) return '';
-    var alt = (caption || htmlAttr(node, 'alt')).replace(/[\[\]]/g, '').replace(/\s+/g, ' ').trim() || 'image';
-    return '![' + alt + '](' + markdownUrl(src) + ')';
+    var title = mdLine(htmlAttr(node, 'title'));
+    var alt = mdLine((title ? '' : caption) || htmlAttr(node, 'alt')) || (title ? '' : 'image');
+    return imageMarkdown(alt, markdownUrl(src), title && caption || title);
   }
   function mdBlock(text) { return text ? '\n\n' + text + '\n\n' : ''; }
   function mdLine(text) { return text.replace(/\s+/g, ' ').trim(); }
@@ -1558,7 +1650,7 @@
           !htmlFind(parts[1], 'img')) {
         var caption = mdLine(htmlText(parts[1]));
         var alt = htmlAttr(parts[0], 'alt').trim();
-        if (glBlock === 'img' || !alt || alt === caption) return mdBlock(htmlImageMd(parts[0], caption));
+        if (glBlock === 'img' || !alt || alt === caption || htmlAttr(parts[0], 'title') === caption) return mdBlock(htmlImageMd(parts[0], caption));
       }
     }
     if (tag === 'img') {
@@ -1585,7 +1677,7 @@
       var cls = htmlAttr(codeEl, 'class') + ' ' + htmlAttr(code, 'class');
       var lm = cls.match(/(?:language-|lang-)([\w+#-]+)/i);
       var lang = htmlAttr(node, 'data-gl-lang') || htmlAttr(code, 'data-lang') || (lm && lm[1]) || '';
-      var raw = htmlText(code).replace(/\r\n?/g, '\n').replace(/^\n|\n$/g, '');
+      var raw = preText(code, glBlock === 'code');
       // 保护代码里的连续空行与行尾空格，等普通段落完成规整再还原。
       ctx.code.push(fencedCode(raw, mdLine(lang).replace(/`/g, '')));
       return mdBlock('\u0000' + (ctx.code.length - 1) + '\u0000');
@@ -1599,7 +1691,8 @@
       return qt ? mdBlock(qt.replace(/\n{3,}/g, '\n\n').split('\n').map(function (line) { return line.trim() ? '> ' + line.trim() : '>'; }).join('\n')) : '';
     }
     if (tag === 'ul' || tag === 'ol' || glBlock === 'ol') {
-      var ordered = tag === 'ol' || glBlock === 'ol', idx = Number(htmlAttr(node, 'start')) || 1, lines = [];
+      var ordered = tag === 'ol' || glBlock === 'ol', lines = [];
+      var idx = listStart({start:Number(htmlAttr(node, 'start') || htmlAttr(node, 'data-gl-start') || 1)});
       for (var k = 0; k < node.childNodes.length; k++) {
         var li = node.childNodes[k];
         if (htmlTag(li) !== 'li' && htmlAttr(li, 'data-gl-role') !== 'li') continue;

@@ -455,6 +455,7 @@ function inspectContent(root, expected, platform, isHint, decoded) {
   const properties = Object.keys(typography);
   const visual = properties.concat(['backgroundColor','textAlign','borderLeftColor','marginTop','paddingLeft','fontFamily']);
   let images = 0, broken = 0, pending = 0;
+  const spaces = new Map(), inline = [], anchors = [], loading = [];
   const codeStarts = [], paragraphs = new Map(), pictures = [];
   // 仅回读时排除已知配图控件。不能跳过整个卡片，真实图片、说明和未知文字仍要核对。
   function imageControl(el) {
@@ -485,7 +486,15 @@ function inspectContent(root, expected, platform, isHint, decoded) {
   function visit(el, inHeading, inBold, inherited, prose) {
     if (el.nodeType === 3) {
       const start = text.length;
-      text += el.nodeValue.replace(/[\s\u200b\ufeff]/g, '');
+      const raw = el.nodeValue.replace(/[\u200b\ufeff]/g, '').replace(/\xa0/g,' ');
+      // 分段、图片锚点仍以去空白的位置对齐。另记每个间隙，兼容平台拆分 span。
+      let removed = 0;
+      for (const match of raw.matchAll(/\s+/g)) {
+        const at = start + match.index - removed;
+        spaces.set(at, (spaces.get(at) || '') + match[0]);
+        removed += match[0].length;
+      }
+      text += raw.replace(/\s/g, '');
       // 只要求原稿正文段落的排版。目的页可把 p 换成 div，或把继承样式移到文本 span 上。
       if (text.length > start && (!expected || prose)) {
         for (const k of properties) if (inherited[k]) typography[k].push([start, text.length, inherited[k]]);
@@ -498,13 +507,18 @@ function inspectContent(root, expected, platform, isHint, decoded) {
     if (tag === 'IMG') {
       images++;
       pictures.push(el);
+      anchors.push(text.length);
       const src = el.getAttribute('src') || '';
       const lazy = el.getAttribute('data-src') || '';
       const remote = /^(?:https?:)?\/\//i;
       if (!src && !lazy || /^\/api\/(?:media|cover)\//i.test(src || lazy) ||
           (!expected && src && el.complete && !el.naturalWidth && !(remote.test(lazy) && lazy !== src) &&
            decoded?.get(el) !== src)) broken++;
-      else if (!expected && !remote.test(src) && !remote.test(lazy)) pending++;
+      else if (!expected) {
+        if (!remote.test(src) && !remote.test(lazy)) pending++;
+        if ((!src || !el.complete || !el.naturalWidth || !el.naturalHeight) && decoded?.get(el) !== src)
+          loading.push(el);
+      }
       return;
     }
     const start = text.length;
@@ -549,6 +563,7 @@ function inspectContent(root, expected, platform, isHint, decoded) {
     for (const child of el.childNodes) visit(child, inHeading || heading, inBold || heavy, current, prose);
     if (text.length > start) {
       if (!expected && tag === 'P' && (platform === 'toutiao' || platform === 'xiaoheihe')) paragraphs.set(start, el);
+      if (expected && tag === 'CODE' && !el.closest('pre')) inline.push([start,text.length]);
       if (heading) headings.push([start, text.length]);
       if (heavy && !heading && !inHeading && !inBold) bold.push([start, text.length]);
     }
@@ -557,7 +572,7 @@ function inspectContent(root, expected, platform, isHint, decoded) {
   for (const node of root.childNodes) visit(node, false, false, {}, false);
   breaks.delete(0);
   breaks.delete(text.length);
-  return { text, breaks, headings, bold, styles, typography, blocks, code, codeStarts, paragraphs, images, pictures, broken, pending };
+  return { text, spaces, inline, breaks, headings, bold, styles, typography, blocks, code, codeStarts, paragraphs, images, pictures, anchors, loading, broken, pending };
 }
 
 // 仅供会破坏 pre 的三个草稿编辑器使用。图片留在当前标签页的分片池里，
@@ -636,31 +651,68 @@ function codeCardsExpr(html, prefix) {
   return '(' + renderDraftCode.toString() + ')(...' + JSON.stringify([html,prefix]) + ')';
 }
 
-async function fillInEditor(T, R, locate, inspect, checkDraft, isHint) {
+// 在编辑页内获取只用于定位当前稿件的证据。标题不能单独证明是同一篇。
+function editorIdentity(fields, title, href) {
+  if (location.href !== href || !fields?.body) return null;
+  const val = e => (e.CodeMirror?.getValue?.() ?? e.value ?? e.innerText ?? '').trim();
+  if (title && (!fields.title || val(fields.title) !== title)) return null;
+  const body = val(fields.body);
+  const images = Array.from(fields.body.querySelectorAll('img:not(.ProseMirror-separator)'),img=>img.currentSrc||img.src);
+  if ((!body && !images.length) || images.some(src=>!src || !/^https:\/\//i.test(src))) return null;
+  return [body, images, performance.timeOrigin];
+}
+
+async function fillInEditor(T, R, locate, inspect, checkDraft, isHint, route, identity) {
   const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
   const detail = [];
   const fail = reason => ({ filled:0, bodyWritten:false, titleWritten:false, detail, reason });
+  const original = T.binding?.href || location.href;
+  const slot = Symbol.for('gaoliu.draft.feedback');
+  const session = T.binding?.id ? window[slot] : null;
+  let assigned = session?.createdHref;
+  function sameDocument(afterBody) {
+    if (T.pendingDocument && performance.timeOrigin !== T.pendingDocument) return false;
+    if (T.binding?.id && (!session || session.id !== T.binding.id || session.key !== T.platform ||
+        session.href !== original || window[slot] !== session)) return false;
+    if (assigned) return location.href === assigned;
+    if (location.href === original) return true;
+    if (!afterBody || !route(T.platform,original,location.href,true,!!session?.clicked)) return false;
+    assigned = location.href;
+    if (session) session.createdHref = assigned;
+    return true;
+  }
+  if (!sameDocument(T.checkOnly)) return fail('页面已切换，已停止写入，请核对平台编辑页');
   const pool = !T.checkOnly && window.__glMediaPool;
   if (pool) {
     T.html = T.html.replace(/src="(\/api\/(?:media|cover)\/[^"]+)"/gi, (all, url) => pool[url] ? 'src="' + pool[url] + '"' : all);
     delete window.__glMediaPool;
   }
-  const { title, body, error } = locate(R, T.requireTitle, T.rich, !!checkDraft);
+  const strict = !!checkDraft || T.draft;
+  const { title, body, error } = locate(R, T.requireTitle, T.rich, strict);
   if (error) return fail(error);
   if (!(T.rich ? T.html : T.body).trim()) return fail('待写入正文为空，已保留原稿');
 
   // 存草稿、后台及批量补填预检之后，平台仍可能自动恢复上次编辑的内容。
   // 每个实际写入点都要重新核对，写标题时正文已经填妥，只检查标题是否仍为空。
-  const pendingHref = T.pendingDocument && location.href;
+  function sameEditors(afterBody) {
+    if (!sameDocument(afterBody)) return false;
+    const current = locate(R, T.requireTitle, T.rich, strict);
+    if (current.error || current.title !== title || current.body !== body) return false;
+    return !session || (session.editors?.title === title && session.editors?.body === body);
+  }
+  if (session && !T.checkOnly) {
+    if (session.editors) return fail('本次编辑器已处理过，未重复填入');
+    session.editors = {title,body};
+  }
   function guard(titleOnly = false) {
-    if (!checkDraft) return;
-    if (T.pendingDocument && (performance.timeOrigin !== T.pendingDocument || location.href !== pendingHref))
-      throw new Error('补填页面已切换，已停止写入，请核对平台编辑页');
-    const current = locate(R, T.requireTitle, T.rich, true);
-    if (current.error || current.title !== title || current.body !== body)
-      throw new Error('平台编辑框已变化，请到编辑页核对后再试');
-    const result = checkDraft(current, titleOnly, T.platform, isHint);
-    if (!result.empty) throw new Error(result.reason);
+    if (!checkDraft && !T.binding) return;
+    if (!sameEditors(titleOnly)) throw new Error('平台页面或编辑框已变化，请到编辑页核对后再试');
+    if (checkDraft) {
+      const result = checkDraft({title,body}, titleOnly, T.platform, isHint);
+      if (!result.empty) throw new Error(result.reason);
+    }
+    // 聚焦标题可能同步触发框架恢复另一篇正文。
+    if (titleOnly && verify().problems.length) throw new Error('正文已变化，未填写标题，请核对平台编辑页');
   }
 
   function select(el) {
@@ -766,6 +818,28 @@ async function fillInEditor(T, R, locate, inspect, checkDraft, isHint) {
       }
       const lost = Array.from(src.breaks).filter(at => !dest.breaks.has(at) && !merged.has(at)).length;
       if (lost) problems.push('丢失 ' + lost + ' 处分段');
+      // 行内代码即使退化为普通文字也要逐个空格核对。正文容许连续空白折叠，
+      // 但不能拼接或拆开单词。块级换行、图片和编号合并的边界单独检查。
+      const inlineChanged = src.inline.some(([start,end]) => {
+        for (let at=start+1; at<end; at++) {
+          if (src.spaces.get(at) !== dest.spaces.get(at) || src.breaks.has(at) !== dest.breaks.has(at)) return true;
+        }
+        return false;
+      });
+      if (inlineChanged) problems.push('行内代码空白或换行已变化');
+      else {
+        const boundaries = new Set([...src.spaces.keys(),...dest.spaces.keys()]);
+        const pics = new Set(src.anchors);
+        const word = /[\p{L}\p{N}_]/u;
+        for (const at of boundaries) {
+          if (!at || at >= src.text.length || src.breaks.has(at) || pics.has(at)) continue;
+          if (word.test(src.text[at-1]) && word.test(src.text[at]) &&
+              src.spaces.has(at) !== (dest.spaces.has(at) || dest.breaks.has(at))) {
+            problems.push('正文词间空格已变化');
+            break;
+          }
+        }
+      }
       if (src.headings.length) {
         const displayed = [...dest.headings, ...dest.bold].sort((a,b) => a[0] - b[0]);
         const n = covered(src.headings, displayed);
@@ -798,7 +872,30 @@ async function fillInEditor(T, R, locate, inspect, checkDraft, isHint) {
         (src.code.length !== dest.code.length || src.code.some((block,i) => block !== dest.code[i])))
       problems.push('代码块内容或缩进已变化');
     if (src.images !== dest.images || dest.broken) problems.push('有效配图 ' + (dest.images - dest.broken) + '/' + src.images + ' 张');
-    else if (dest.images) notes.push('配图 ' + dest.images + ' 张');
+    else if (dest.images) {
+      notes.push('配图 ' + dest.images + ' 张');
+      if (src.anchors.some((at,i) => at !== dest.anchors[i])) problems.push('配图所在段落或位置已变化');
+      if (dest.loading.length) problems.push('有 ' + dest.loading.length + ' 张配图尚未加载完成');
+      // 平台转存时可能改 CDN 域名和签名。可识别的原图不能移位，无法比对的
+      // 转存地址明确列出待核对，不把 URL 变化单独当作错图。
+      const before = src.pictures.map(img => img.getAttribute('src') || img.getAttribute('data-src'));
+      const now = dest.pictures.map(img => img.currentSrc || img.getAttribute('src'));
+      const known = new Set(before);
+      const captured = session?.pictures;
+      let uncertain = 0;
+      for (let i=0;i<now.length;i++) {
+        const old = captured?.[i];
+        const img = dest.pictures[i];
+        if ((before[i] !== now[i] && known.has(now[i])) ||
+            (old && old.url !== now[i] && captured.some(pic => pic.url === now[i])) ||
+            (old?.w && img.naturalWidth && Math.abs(img.naturalWidth*old.h/(img.naturalHeight*old.w)-1) > .02)) {
+          problems.push('第 ' + (i+1) + ' 张配图内容或顺序已变化');
+          break;
+        }
+        if (before[i] !== now[i] || (old && old.url !== now[i])) uncertain++;
+      }
+      if (uncertain) warnings.push(uncertain + ' 张图经平台转存，请核对图片内容和顺序');
+    }
     if (dest.pending && (T.checkOnly || T.platform !== 'wechat')) problems.push('有 ' + dest.pending + ' 张配图仍为临时地址，未确认转存');
     if (src.styles.size) {
       const kept = Array.from(src.styles).filter(k => dest.styles.has(k)).length;
@@ -919,7 +1016,40 @@ async function fillInEditor(T, R, locate, inspect, checkDraft, isHint) {
       }
     }
     if (!title || readText(title).trim() !== T.title.trim()) result.problems.push('标题与原稿不一致');
+    // 独立重开时只传递图片地址摘要和尺寸，不向另一标签传临时签名或图床链接。
+    let evidence;
+    if (!result.problems.length && lastRead?.images && (T.binding?.capturePictures || T.binding?.pictures)) {
+      const digest = async img => {
+        let key = '';
+        const url = img.currentSrc || img.src;
+        if (window.crypto?.subtle && /^https:\/\//i.test(url)) {
+          const hash = await window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(url));
+          key = Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('');
+        }
+        return {key,w:img.naturalWidth,h:img.naturalHeight};
+      };
+      evidence = await Promise.all(lastRead.pictures.map(digest));
+      const prior = T.binding.pictures;
+      if (prior) {
+        const previous = new Set(prior.map(pic=>pic.key).filter(Boolean));
+        const wrong = evidence.some(({key,w,h},i) => {
+          const old = prior[i];
+          return !old || (key !== old.key && previous.has(key)) ||
+            (old.w > 0 && w > 0 && Math.abs(w*old.h/(h*old.w)-1) > .02);
+        });
+        if (wrong || prior.length !== evidence.length) result.problems.push('重开草稿的配图顺序或比例已变化');
+        else if (evidence.some((item,i)=>!item.key || item.key !== prior[i].key))
+          result.warnings.push('重开草稿后图片地址变化，请核对图片内容和顺序');
+      }
+    }
+    if (strict && !sameEditors(true)) result.problems.push('平台页面或编辑框已变化');
+    if (session) {
+      // 将严格校验留给同文档的点击动作，避免两次 CDP 调用之间换稿。
+      session.recheck = result.problems.length ? null : () => sameEditors(true) &&
+        readText(title).trim() === T.title.trim() && !verify().problems.length;
+    }
     return { verified:!result.problems.length, reason:result.problems.join('，'),
+      ...(T.binding?.capturePictures && evidence ? {pictures:evidence} : {}),
       ...(result.warnings?.length ? { layoutWarning:result.warnings.join('，') } : {}) };
   }
   // 一些平台在事件结束后才异步过滤 HTML。首次读回通过后，再等标题写入和页面更新并复核。
@@ -947,7 +1077,11 @@ async function fillInEditor(T, R, locate, inspect, checkDraft, isHint) {
     if (!result.problems.length) break;
     // 懒加载的图片节点可能尚无 src。进入滚动加载流程后仍需重新完整核对。
     if (zhihuImages && lastRead?.images === src.images && lastRead.text === src.text &&
-        (lastRead.broken || lastRead.pending)) break;
+        (lastRead.broken || lastRead.pending || lastRead.loading.length)) break;
+    // 长稿有些图只有到视口内才开始加载。仅在编辑器和页面仍是本稿时触发滚动。
+    if (T.draft && lastRead?.loading.length && sameEditors(true)) {
+      lastRead.loading[i % lastRead.loading.length].scrollIntoView({block:'center',behavior:'instant'});
+    }
   }
   if (wxDraft && result.problems.length) {
     if (!lastRead.text && !lastRead.images) {
@@ -1005,6 +1139,29 @@ async function fillInEditor(T, R, locate, inspect, checkDraft, isHint) {
   }
   if (result.problems.length) return fail(result.problems.join('，'));
   const writeTitle = !!(title && T.title);
+  // 知乎会先保存正文，再用新的草稿编号替换 /write。在这个过程中标题框
+  // 能显示输入的文字，云端却可能返回“无标题”。等同一稿件完成首次保存。
+  if (writeTitle && T.draft && T.platform==='zhihu' && original==='https://zhuanlan.zhihu.com/write') {
+    const deadline = Math.min(started + 81000, Date.now() + 30000);
+    let stableSince = 0, ready = false;
+    const shown = selector => [...document.querySelectorAll(selector)].filter(el =>
+      !el.closest('[contenteditable=true],[hidden],[aria-hidden=true],[inert]') && el.offsetWidth && el.offsetHeight &&
+      el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}));
+    while (Date.now() < deadline) {
+      if (!sameEditors(true) || document.visibilityState !== 'visible' || !navigator.onLine)
+        return fail('知乎分配草稿期间页面已变化或不可用，未填写标题');
+      if (shown('.Modal,.Captcha,[role=dialog],[role=alertdialog],[aria-modal=true],dialog[open]').length)
+        return fail('知乎有弹窗阻止编辑，请在原页核对，未填写标题');
+      const tips=shown('.DraftStatusTip');
+      const saved=/^https:\/\/zhuanlan\.zhihu\.com\/p\/\d+\/edit\/?$/.test(location.href) &&
+        tips.length===1 && /^(?:刚刚|\d+分钟前)·草稿$/.test(tips[0].innerText.replace(/\s/g,''));
+      if (!saved) stableSince=0;
+      else if (!stableSince) stableSince=Date.now();
+      else if (Date.now()-stableSince>=1800) { ready=true; break; }
+      await wait(240);
+    }
+    if (!ready) return fail('等待知乎首次保存正文超时，请查看原编辑页，未填写标题');
+  }
   if (writeTitle) {
     if (!title.isConnected) return fail('标题框已变化，未写入标题');
     try { writeText(title, T.title); }
@@ -1013,24 +1170,33 @@ async function fillInEditor(T, R, locate, inspect, checkDraft, isHint) {
   await wait(500);
   result = verify();
   if (result.problems.length) return fail(result.problems.join('，'));
+  if ((strict || T.binding) && !sameEditors(true)) return fail('平台页面或编辑框已变化，请核对原稿');
   if (writeTitle && (!title.isConnected || readText(title).trim() !== T.title.trim())) return fail('标题回读与原稿不一致');
+  if (session && lastRead?.images) {
+    session.pictures = lastRead.pictures.map(img => ({
+      url:img.currentSrc || img.getAttribute('src'), w:img.naturalWidth, h:img.naturalHeight
+    }));
+  }
   if (writeTitle) detail.push('标题已核对');
   detail.push('正文已核对（' + [mode, ...result.notes].join('，') + '）');
-  return { filled:writeTitle ? 2 : 1, bodyWritten:true, titleWritten:writeTitle, detail, url:location.href };
+  const resultData = { filled:writeTitle ? 2 : 1, bodyWritten:true, titleWritten:writeTitle, detail, url:location.href };
+  // 封面处理可能耗时。完成正文核对的同一时刻即记录原稿，不能事后把换过的稿件认作原稿。
+  if (T.binding?.captureIdentity) resultData.identity = identity({title,body},writeTitle ? T.title.trim() : '',location.href);
+  return resultData;
 }
 
-function fillExpr(task, rule, pendingDocument) { return editorExpr(task, rule, false, pendingDocument); }
-function readbackExpr(task, rule) { return editorExpr(task, rule, true); }
-function editorExpr(task, rule, checkOnly, pendingDocument) {
+function fillExpr(task, rule, pendingDocument, binding) { return editorExpr(task, rule, false, pendingDocument, binding); }
+function readbackExpr(task, rule, binding) { return editorExpr(task, rule, true, undefined, binding); }
+function editorExpr(task, rule, checkOnly, pendingDocument, binding) {
   const guarded = !checkOnly && (task.delivery === 'draft' || !!pendingDocument);
-  const { checkEmpty, editorHint } = require('./draft_guard');
+  const { checkEmpty, editorHint, draftRoute } = require('./draft_guard');
   const guard = guarded ? checkEmpty.toString() : 'null';
   const data = {
-    checkOnly, pendingDocument, draft:task.delivery === 'draft', platform:task.platform || '', title:task.title || '', body:task.body || '', html:task.bodyHtml || '',
+    checkOnly, pendingDocument, binding, draft:task.delivery === 'draft', platform:task.platform || '', title:task.title || '', body:task.body || '', html:task.bodyHtml || '',
     requireTitle:(guarded || !!task.title) && pBy(task.platform)?.kind === 'article', rich:!!task.rich, markdown:!!task.markdown, verifyCards:!!task.verifyCards
   };
   return '(async function(){var T=' + JSON.stringify(data) + ';var R=' + JSON.stringify(rule || {}) +
-    ';return (' + fillInEditor.toString() + ')(T,R,(' + findEditors.toString() + '),(' + inspectContent.toString() + '),(' + guard + '),(' + editorHint.toString() + '));})()';
+    ';return (' + fillInEditor.toString() + ')(T,R,(' + findEditors.toString() + '),(' + inspectContent.toString() + '),(' + guard + '),(' + editorHint.toString() + '),(' + draftRoute.toString() + '),(' + editorIdentity.toString() + '));})()';
 }
 
 /* 注入：进入点选校准模式。点一下页面元素，生成尽量短且唯一的 CSS 选择器。 */
@@ -1141,4 +1307,4 @@ function pageStateExpr(beforeUrl, baseline) {
     '})()';
 }
 
-module.exports = { PLATFORMS, pBy, matchPlatform, scrapeExpr, findEditors, editorCheckExpr, fillExpr, readbackExpr, codeCardsExpr, pickStartExpr, PICK_READ, PICK_CANCEL, precheckExpr, clickExpr, PAGE_BASELINE_EXPR, pageStateExpr };
+module.exports = { PLATFORMS, pBy, matchPlatform, scrapeExpr, findEditors, editorIdentity, editorCheckExpr, fillExpr, readbackExpr, codeCardsExpr, pickStartExpr, PICK_READ, PICK_CANCEL, precheckExpr, clickExpr, PAGE_BASELINE_EXPR, pageStateExpr };

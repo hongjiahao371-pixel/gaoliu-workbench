@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>稿流 · 自媒体工作台</title>
-<script src="/formatter.js?v=20261227"></script>
+<script src="/formatter.js?v=20261227-270"></script>
 <style>
   :root{
     --bg:#f3f6f4;
@@ -1178,7 +1178,7 @@
         <span class="ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1Z"/></svg></span>
         账号与设置
       </div>
-      <div class="ver"><span>v2.6.0 · NAS 工作台</span></div>
+      <div class="ver"><span>v2.7.0 · NAS 工作台</span></div>
     </div>
   </aside>
   <div class="main">
@@ -1428,15 +1428,28 @@ function collectWbKeepUrls(){
   var out=[];
   if(wbDraft.coverUrl)out.push(wbDraft.coverUrl);
   if(wbDraft.coverFile)out.push(wbDraft.coverFile);
-  var m=String(wbDraft.raw||'').match(/\/api\/(?:media|cover)\/[A-Za-z0-9._-]+/g);
+  var m=[wbDraft.raw,wbAiUndo&&wbAiUndo.raw].join(" ").match(/\/api\/(?:media|cover)\/[A-Za-z0-9._-]+/g);
   if(m)out=out.concat(m);
   return out;
+}
+var reportedMedia='',reportingMedia='';
+async function reportDraftMedia(refresh){
+  if(!revision||exitingAccount)return;
+  var names=Array.from(new Set(collectWbKeepUrls().filter(function(u){return /^(?:\/api\/(?:media|cover)\/)?[a-z\d_-]+\.(?:jpg|jpeg|png|gif|webp|bmp)$/i.test(u);}))).sort();
+  var sig=JSON.stringify(names);
+  if(!names.length||reportingMedia===sig||(!refresh&&reportedMedia===sig))return;
+  reportingMedia=sig;
+  var res=await post('/api/media/keep',{keepUrls:names});
+  if(reportingMedia===sig)reportingMedia='';
+  if(res.ok)reportedMedia=sig;
+  else toast('暂存图片保护未同步，请保存到稿件库，暂勿清理图片');
 }
 var localDraftFailed=false;
 function persistDraft(){
   clearTimeout(wbSaveTimer);wbSaveTimer=null;
   if(exitingAccount)return;
   var text=JSON.stringify(wbDraft);
+  reportDraftMedia(false);
   if(tabDraftKey)try{sessionStorage.setItem(tabDraftKey,text);}catch(_){
     try{sessionStorage.removeItem(tabDraftKey);}catch(_){}
   }
@@ -1455,20 +1468,32 @@ function saveWbDraft(){
 function newDraft(fields){
   return Object.assign({docId:'',title:'',shortTitle:'',author:'',summary:'',tags:'',raw:'',coverUrl:'',coverFile:'',importUrl:''},fields||{});
 }
+// 内存中的稿件库可能已被更新，只同 NAS 最后确认写入的版本比较。
+var committedDocs=[],pendingCover=null,coverChoice=0;
 function draftChanged(){
-  var saved=state.docs.find(function(d){return d.id===wbDraft.docId;})||{};
+  if(wbDraft.coverPending)return true;
+  var saved=committedDocs.find(function(d){return d.id===wbDraft.docId;})||{};
   return ['title','shortTitle','author','summary','tags','raw','coverUrl','coverFile'].some(function(k){return (wbDraft[k]||'')!==(saved[k]||'');});
 }
 function replaceDraft(next){
   flushPreviewSync();
+  if(unsaved&&wbDraft.docId&&draftChanged()){
+    persistDraft();toast('当前稿尚未保存到 NAS，请先重试保存，或导出副本后刷新');return false;
+  }
   if(draftChanged()&&!confirm('当前修改还没有保存到稿件库，继续将替换工作台内容。确定继续吗？'))return false;
   clearTimeout(previewTimer);
   pastedStyle='';wbTuning=null;
+  pendingCover=null;
   wbDraft=normalizeArticle(newDraft(next));
   wbAiUndo=null;wbAiTitles=[];wbShortCands=[];results={};previewDirty=false;
   if($('wbPaneEdit'))$('wbPaneEdit').checked=true;
   persistDraft();
   return true;
+}
+function updateDocFromDraft(doc){
+  wbDraft.title=wbDraft.title||'未命名稿件';
+  ['title','shortTitle','author','summary','tags','raw','coverUrl','coverFile'].forEach(function(k){doc[k]=wbDraft[k]||'';});
+  doc.updatedAt=Date.now();
 }
 function draftFromDoc(d){
   return normalizeArticle(newDraft({docId:d.id,title:d.title||'',shortTitle:d.shortTitle||'',author:d.author||'',summary:d.summary||'',tags:d.tags||'',raw:d.raw||'',coverUrl:d.coverUrl||'',coverFile:d.coverFile||'',savedAt:d.updatedAt||d.createdAt}));
@@ -1535,6 +1560,12 @@ function save(){
       return false;
     }
     revision=resp.revision;
+    committedDocs=payload.docs;
+    var saved=committedDocs.find(function(d){return d.id===wbDraft.docId;});
+    if(saved&&wbDraft.savedAt!==(saved.updatedAt||saved.createdAt)){
+      wbDraft.savedAt=saved.updatedAt||saved.createdAt;
+      persistDraft();
+    }
     if(sequence===saveNumber){
       unsaved=false;
       $('saveWarning').classList.add('hidden');
@@ -1552,6 +1583,7 @@ function acceptSnapshot(resp){
   var srv=resp.store;
   revision=resp.revision;tasksRevision=resp.tasksRevision;
   ['docs','tasks','topics','materials','schedule'].forEach(function(k){state[k]=srv[k]||[];});
+  committedDocs=state.docs.map(function(doc){return Object.assign({},doc);});
   state.settings=srv.settings;
   rules=resp.rules||{};
   ensureSettingsShape();
@@ -1714,7 +1746,7 @@ async function readDocx(file){
     function walk(el){
       if(!el||el.nodeType!==1)return;
       var ln=el.localName||'';
-      if(ln==='Fallback'||ln==='del'||ln==='txbxContent')return;
+      if(ln==='Fallback'||ln==='del'||ln==='moveFrom'||ln==='txbxContent')return;
       if(ln==='blip'||ln==='imagedata')grabAttrs(el);
       for(var c=0;c<el.childNodes.length;c++)walk(el.childNodes[c]);
     }
@@ -1767,6 +1799,8 @@ async function readDocx(file){
         if(cln==='t')seg+=cn.textContent||'';
         else if(cln==='br'||cln==='cr')seg+='\n';
         else if(cln==='tab')seg+='\t';
+        // XML 正文不含 NUL。先记下图形占位，再按 rId 顺序加载，避免同一 run 中的图被挪到句末。
+        else if(cln!=='rPr'&&cn.firstElementChild)seg+='\0'.repeat(collectRids(cn).length);
       }
       if(!seg)continue;
       plain+=seg;
@@ -1800,17 +1834,18 @@ async function readDocx(file){
           if(cv&&cv!=='auto'&&!/^(000000|111111|222222|333333|444444|555555|666666|777777|888888|1f2937|374151|262626)$/.test(cv))hasAccentColor=true;
         }
       }
-      var visLen=seg.replace(/\s+/g,'').length;
+      var visLen=seg.replace(/[\s\0]+/g,'').length;
       if(visLen){
         totalChars+=visLen;
         if(isBold)boldChars+=visLen;
         if(isCode)monoChars+=visLen;
       }
-      var last=runs.length?runs[runs.length-1]:null;
-      if(last&&last.bold===isBold&&last.code===isCode){
-        last.text+=seg;
-      }else{
-        runs.push({text:seg,bold:isBold,code:isCode});
+      for(var part of seg.split(/(\0)/)){
+        if(!part)continue;
+        var last=runs.length?runs[runs.length-1]:null;
+        if(part==='\0')runs.push({text:part});
+        else if(last&&last.bold===isBold&&last.code===isCode)last.text+=part;
+        else runs.push({text:part,bold:isBold,code:isCode});
       }
     }
     if(!plain){
@@ -1848,35 +1883,50 @@ async function readDocx(file){
     md=md.replace(/\*\*\s*\*\*/g,'');
     var allBold=totalChars>0&&(boldChars/totalChars)>=0.88;
     var allMono=totalChars>0&&(monoChars/totalChars)>=0.72;
+    var positioned=plain.replace(/\t/g,'  ').trim();
+    plain=plain.replace(/\0/g,'');
     // 正文和题名沿用原有的空白处理，代码必须保留 w:tab、段首缩进和软换行。
-    return {codeText:plain,plain:plain.replace(/\t/g,'  ').trim(),md:md.replace(/\t/g,'  ').trim(),allBold:allBold,allMono:allMono,pShaded:pShaded,maxSz:maxSz,hasAccentColor:hasAccentColor};
+    return {codeText:plain,plain:plain.replace(/\t/g,'  ').trim(),positioned:positioned,md:md.replace(/\t/g,'  ').trim(),allBold:allBold,allMono:allMono,pShaded:pShaded,maxSz:maxSz,hasAccentColor:hasAccentColor};
   }
   function paraText(pNode){return paraMeta(pNode).plain;}
 
   // 2. 解析 word/numbering.xml 区分有序列表(decimal)与无序列表(bullet)
-  var numFormatById={};
+  var numLevels=new Map();
+  function numberingLevel(level,base){
+    var fmt=wordVal(level,'numFmt')||(base&&base.fmt)||'';
+    var start=wordVal(level,'start');
+    return {fmt:fmt,start:/^\d+$/.test(start)?Number(start):(base?base.start:1)};
+  }
   var numEntry=findEntry('word/numbering.xml');
   if(numEntry){
     try{
       var numDom=new DOMParser().parseFromString(dec.decode(await extractBytes(numEntry)),'application/xml');
-      var absMap={};
+      var absMap=new Map();
       var absList=numDom.getElementsByTagNameNS('*','abstractNum');
       for(var ai=0;ai<absList.length;ai++){
         var aid=absList[ai].getAttribute('w:abstractNumId')||absList[ai].getAttribute('abstractNumId')||'';
         var lvls=absList[ai].getElementsByTagNameNS('*','lvl');
-        var fmt0='';
+        var levels=new Map();
         for(var li=0;li<lvls.length;li++){
-          var nf=lvls[li].getElementsByTagNameNS('*','numFmt')[0];
-          if(nf){fmt0=nf.getAttribute('w:val')||nf.getAttribute('val')||'';break;}
+          levels.set(wordAttr(lvls[li],'ilvl')||'0',numberingLevel(lvls[li]));
         }
-        if(aid)absMap[aid]=fmt0;
+        if(aid)absMap.set(aid,levels);
       }
       var nums=numDom.getElementsByTagNameNS('*','num');
       for(var ni=0;ni<nums.length;ni++){
         var nid=nums[ni].getAttribute('w:numId')||nums[ni].getAttribute('numId')||'';
         var ref=nums[ni].getElementsByTagNameNS('*','abstractNumId')[0];
         var rid0=ref?(ref.getAttribute('w:val')||ref.getAttribute('val')||''):'';
-        if(nid&&absMap[rid0])numFormatById[nid]=absMap[rid0];
+        if(!nid||!absMap.has(rid0))continue;
+        var resolved=new Map(absMap.get(rid0));
+        for(var overwrite of nums[ni].getElementsByTagNameNS('*','lvlOverride')){
+          var level=wordAttr(overwrite,'ilvl')||'0';
+          var entry=numberingLevel(child(overwrite,'lvl'),resolved.get(level));
+          var firstNum=wordVal(overwrite,'startOverride');
+          if(/^\d+$/.test(firstNum))entry.start=Number(firstNum);
+          resolved.set(level,entry);
+        }
+        numLevels.set(nid,resolved);
       }
     }catch(ne){}
   }
@@ -1890,12 +1940,21 @@ async function readDocx(file){
   function flushCodeBuf(){
     if(!codeBuf.length)return;
     var text=codeBuf.join('\n');
-    lines.push(FMT.fencedCode(text,cliCommand.test(text)?'bash':''));
+    lines.push(FMT.fencedCode(text,text.split('\n').some(isCliCommand)?'bash':''));
     lines.push('');
     codeBuf=[];
     codeGaps=[];
   }
-  var cliCommand=/^[ \t]*(?:(?:ulimit|strata|export|sudo|docker|python3?|pip|npm|node|git|curl|wget|cd|ls|chmod|cat|echo)\s+|\.\/[a-zA-Z0-9._-]+)/im;
+  function isCliCommand(line){
+    var cmd=line.trim().replace(/^\$\s+/,'');
+    if(/^\.\/[a-zA-Z0-9._-]+/.test(cmd))return true;
+    // “Docker 是…”、“Python 3.12 支持…” 也是常见的技术文章开头。
+    var m=/^(ulimit|strata|export|sudo|docker|python3?|pip|npm|node|git|curl|wget|cd|ls|chmod|cat|echo)\s+(.+)$/.exec(cmd);
+    if(!m)return false;
+    if(m[1]==='echo'||/^["']/.test(m[2]))return true;
+    if(/[。！？；，]$/.test(cmd))return false;
+    return !/^[\u3400-\u9fff]/.test(m[2])||/^[^\s]+(?:\/|\.\w+(?:\s|$))/.test(m[2]);
+  }
   function indentedWordCode(info){
     return !info.numbered&&/^(?: {4}| {0,3}\t)/.test(info.codeText)&&
       /^(?:#|\/\/|\/\*|[a-z_$][\w$.]*\(|(?:def|class|if|for|while|return|const|let|var|function)\s|[a-z_$][\w$.]*\s*=|[{};]$)/i.test(info.plain);
@@ -1906,7 +1965,7 @@ async function readDocx(file){
     if(info.allMono&&(s.length>=3||codeBuf.length))return true;
     if(info.pShaded&&s.length>=6&&(s.indexOf('\n')>=0||/^(?:#\s|\.?\/|[a-z0-9_-]+\s+--)/i.test(s)))return true;
     var first=s.split('\n')[0].trim();
-    if(cliCommand.test(first))return true;
+    if(isCliCommand(first))return true;
     if(/^--?[a-zA-Z0-9_-]+(?:\s|=|$)/.test(first))return true;
     if(/\\\s*$/.test(first)&&/--[a-z0-9-]+/i.test(s))return true;
     if(/^#\s+/.test(first)&&(s.indexOf('\n')>=0||/--[a-z0-9-]+|ulimit|\/etc\/|limits\.conf|strata|llama/i.test(s)))return true;
@@ -1944,7 +2003,7 @@ async function readDocx(file){
   }
   function getStyle(id){
     if(styleCache.has(id))return styleCache.get(id);
-    var item={role:0,size:0,align:'',numbered:false,name:''},seen=new Set();
+    var item={role:0,size:0,align:'',numId:'',level:'',name:''},seen=new Set();
     // 防止损坏的 basedOn 循环，不把数字 ID 直接当作标题级别。
     for(var cur=id;cur&&!seen.has(cur)&&seen.size<32;){
       seen.add(cur);
@@ -1955,7 +2014,9 @@ async function readDocx(file){
       if(!item.role&&/^[0-8]$/.test(outline))item.role=Number(outline)+1;
       item.align=item.align||wordVal(pp,'jc');
       item.size=item.size||Number(wordVal(rp,'sz'));
-      if(Number(wordVal(child(pp,'numPr'),'numId'))>0)item.numbered=true;
+      var numPr=child(pp,'numPr');
+      item.numId=item.numId||wordVal(numPr,'numId');
+      item.level=item.level||wordVal(numPr,'ilvl');
       cur=wordVal(def,'basedOn');
     }
     styleCache.set(id,item);
@@ -1970,8 +2031,13 @@ async function readDocx(file){
     if(/^[0-9]$/.test(outline)&&typeof info.role==='number')info.role=outline==='9'?0:Number(outline)+1;
     info.size=info.maxSz||Number(wordVal(child(pp,'rPr'),'sz'))||st.size;
     info.center=(wordVal(pp,'jc')||st.align)==='center';
-    var numId=wordVal(child(pp,'numPr'),'numId');
-    info.numbered=numId?Number(numId)>0:st.numbered;
+    var numPr=child(pp,'numPr');
+    // 段落可以只引用带编号的样式，也可以用 numId=0 明确关闭继承的编号。
+    info.numId=wordVal(numPr,'numId')||st.numId;
+    info.level=wordVal(numPr,'ilvl')||st.level||'0';
+    var levels=numLevels.get(info.numId);
+    info.list=levels&&(levels.get(info.level)||levels.get('0'));
+    info.numbered=Number(info.numId)>0&&(!info.list||info.list.fmt!=='none');
     paraCache.set(node,info);
     return info;
   }
@@ -2009,16 +2075,37 @@ async function readDocx(file){
   }
   var articleTitle='',titleSource='',titleNode=null,shiftHeadings=false;
 
+  async function wordImage(rid){
+    var med=await ensureImageUrl(rid);
+    return med?'![图片'+(++imgCounter)+']('+med.url+')':'';
+  }
+  async function paragraphContent(node,table){
+    var info=paragraph(node),rids=collectRids(node);
+    var positioned=info.positioned;
+    // 保留纯图片段、标题附图和段末配图的原有独立排版。表格中的图留在原单元格。
+    if(node!==titleNode&&rids.length&&(table||/\0[\s\0]*[^\s\0]/.test(positioned))&&
+       rids.length===positioned.split('\0').length-1){
+      var images=[];
+      for(var rid of rids)images.push(await wordImage(rid));
+      function insert(text){
+        var i=0;
+        return text.replace(/\0/g,function(){return images[i++];});
+      }
+      return {md:insert(info.md),text:insert(positioned),pending:[],inline:true};
+    }
+    return {md:info.md.replace(/\0/g,'').trim(),text:info.plain,pending:rids,inline:false};
+  }
   async function processPara(node){
     var info=paragraph(node),s=info.plain;
-    var rids=collectRids(node);
+    var content=await paragraphContent(node,false),rids=content.pending;
     var tboxes=collectTextBoxes(node);
     // 提取标题时只跳过文字，同段图片和文本框仍按原顺序处理。
     if(!s&&codeBuf.length&&!rids.length&&!tboxes.length)codeGaps.push(info.codeText);
     if(s&&node!==titleNode){
-      var isCodeLine=!info.role&&looksLikeCliCode(s,info,info.style);
+      var canBeCode=!info.role&&!info.numbered&&!content.inline;
+      var isCodeLine=canBeCode&&looksLikeCliCode(s,info,info.style);
       // 如果前面已经在收集代码块，且当前行是接续命令或注释（含 # 注释、参数行、单行命令），合并进同一代码块
-      if(!isCodeLine&&!info.role&&codeBuf.length&&(/^#\s/.test(s)||/^--?[\w-]+/.test(s)||/\\\s*$/.test(s)||
+      if(!isCodeLine&&canBeCode&&codeBuf.length&&(/^#\s/.test(s)||/^--?[\w-]+/.test(s)||/\\\s*$/.test(s)||
           (/^(?: {4}| {0,3}\t)/.test(info.codeText)&&/[{}=;:]$/.test(s)))){
         isCodeLine=true;
       }
@@ -2034,11 +2121,8 @@ async function readDocx(file){
         var isSubNumHeading=/^(?:\d+\.\d+\s+\S+|方案\s*\d+\s*[：:]\s*\S+|真相\s*\d+\s*[：:]\s*\S+|写在最后[：:]?$|揭秘[：:]\s*\S+|一句话选型口诀$)/.test(s)&&s.length<=48&&s.indexOf('\n')<0;
         var looksH2=!hm&&!isSubNumHeading&&(isCnChapter||(s.length<=42&&s.indexOf('\n')<0&&!/[。；;]$/.test(s)&&info.maxSz>=30));
         var looksH3=!hm&&!looksH2&&(isSubNumHeading||(s.length<=44&&s.indexOf('\n')<0&&!/[。；;]$/.test(s)&&!/^(?:图|表|注|提示|先甩出|备选爆款|结论一句话|一句话总结|客观极客总结|原因一秒破案)/.test(s)&&(info.maxSz>=26||(info.allBold&&s.length<=34&&!/^\d+[.、]\s/.test(s)&&!/^[·•●○◦▪▫\-]\s/.test(s)&&!/^[“"「]/.test(s)))));
-        var numPr=child(child(node,'pPr'),'numPr');
-        var numIdEl=numPr?numPr.getElementsByTagNameNS('*','numId')[0]:null;
-        var numId=numIdEl?(numIdEl.getAttribute('w:val')||numIdEl.getAttribute('val')||''):'';
-        var numFmt=numId?(numFormatById[numId]||''):'';
-        var bodyMd=(info.md||s);
+        var bodyMd=content.md||s;
+        var headingText=content.text.replace(/\n+/g,' ');
         // 普通文本若行首为 "# "（非代码块），防误判为 Markdown 一级标题
         if(/^#{1,6}\s/.test(bodyMd))bodyMd='\\'+bodyMd;
 
@@ -2047,19 +2131,20 @@ async function readDocx(file){
           lines.push('');
         }else if(hm){
           var lv=Math.min(6,Math.max(2,hm+(shiftHeadings?1:0)));
-          lines.push(new Array(lv+1).join('#')+' '+s.replace(/\n+/g,' '));
+          lines.push(new Array(lv+1).join('#')+' '+headingText);
           lines.push('');
-        }else if(looksH2){
-          lines.push('## '+s.replace(/\n+/g,' '));
+        }else if(looksH2&&!info.numbered){
+          lines.push('## '+headingText);
           lines.push('');
-        }else if(looksH3){
-          lines.push('### '+s.replace(/\n+/g,' '));
+        }else if(looksH3&&!info.numbered){
+          lines.push('### '+headingText);
           lines.push('');
-        }else if(numPr){
-          var isOrd=!!(numFmt&&numFmt!=='bullet'&&numFmt!=='none');
-          if(isOrd){
-            listCounters[numId]=(listCounters[numId]||0)+1;
-            lines.push(listCounters[numId]+'. '+bodyMd.replace(/^\d+[.、]\s*/,'').replace(/\n+/g,' '));
+        }else if(info.numbered){
+          if(info.list&&info.list.fmt&&info.list.fmt!=='bullet'){
+            var key=info.numId+':'+info.level;
+            var number=listCounters[key]===undefined?info.list.start:listCounters[key]+1;
+            listCounters[key]=number;
+            lines.push(number+'. '+bodyMd.replace(/^\d+[.、]\s*/,'').replace(/\n+/g,' '));
           }else{
             lines.push('- '+bodyMd.replace(/^[·•●○◦▪▫\-]\s*/,'').replace(/\n+/g,' '));
           }
@@ -2081,12 +2166,8 @@ async function readDocx(file){
     }
     if(rids.length||tboxes.length)flushCodeBuf();
     for(var r=0;r<rids.length;r++){
-      var med=await ensureImageUrl(rids[r]);
-      if(med){
-        imgCounter++;
-        lines.push('![图片'+imgCounter+']('+med.url+')');
-        lines.push('');
-      }
+      var image=await wordImage(rids[r]);
+      if(image)lines.push(image,'');
     }
     for(var tb=0;tb<tboxes.length;tb++){
       await walkContainer(tboxes[tb]);
@@ -2126,13 +2207,13 @@ async function readDocx(file){
           var cellParts=[];
           var ps=tc.getElementsByTagNameNS('*','p');
           for(var pi=0;pi<ps.length;pi++){
-            var pt=paraText(ps[pi]).replace(/\s+/g,' ').trim();
+            var content=await paragraphContent(ps[pi],true);
+            var pt=content.text.replace(/\s+/g,' ').trim();
+            for(var rid of content.pending)tblImgs.push(rid);
             if(pt)cellParts.push(pt);
           }
           var txt=(cellParts.length?cellParts.join(' '):paraText(tc)).replace(/\s+/g,' ').replace(/\|/g,'\\|').trim();
           cells.push(txt);
-          var rids=collectRids(tc);
-          for(var k=0;k<rids.length;k++)tblImgs.push(rids[k]);
         }
       }
       if(cells.length)rows.push(cells);
@@ -2145,8 +2226,8 @@ async function readDocx(file){
       lines.push('');
     }
     for(var ti=0;ti<tblImgs.length;ti++){
-      var med=await ensureImageUrl(tblImgs[ti]);
-      if(med){imgCounter++;lines.push('![图片'+imgCounter+']('+med.url+')');lines.push('');}
+      var image=await wordImage(tblImgs[ti]);
+      if(image)lines.push(image,'');
     }
   }
 
@@ -2622,12 +2703,17 @@ async function setDelivery(keys,mode){
   paintWorkbenchSites();
   if(await save())toast((targets.length===1?pBy(targets[0]).name:targets.length+' 个文章平台')+'已设为'+(mode==='draft'?'存草稿，发布由你确认':'仅填入编辑器'));
 }
+var coverActions=['wb-push-now','wb-publish-now','wb-compare','wb-save-doc','wb-save-doc-new'];
 function updatePushButtons(){
+  coverActions.forEach(function(act){
+    var control=document.querySelector('[data-act="'+act+'"]');
+    if(control)control.disabled=!!wbDraft.coverPending;
+  });
   var ks=selectedOrderedKeys(wbSelected),summary=deliverySummary(ks);
   var btn=$('btnWbPush');
   if(btn){
-    btn.disabled=!!(isPushing||conn.busy||!ks.length);
-    btn.textContent=(isPushing||conn.busy)?'正在处理…':summary.label;
+    btn.disabled=!!(wbDraft.coverPending||isPushing||conn.busy||!ks.length);
+    btn.textContent=wbDraft.coverPending?(pendingCover?'上传封面中…':'请检查封面'):(isPushing||conn.busy)?'正在处理…':summary.label;
     $('wbDeliveryNote').textContent=summary.note;
     updateDraftHint();
   }
@@ -2688,6 +2774,44 @@ function paintWorkbenchSites(){
   });
 }
 
+function coverMarkup(){
+  var remove='<button class="btn sm ghost" data-act="wb-cover-clear">移除</button>';
+  if(wbDraft.coverPending)return '<span role="status">'+(pendingCover?'封面上传中…':'封面未上传成功，请重选')+'</span>'+
+    (wbDraft.coverUrl?'<button class="btn sm" data-act="wb-cover-cancel">沿用原图</button>'+remove:'<button class="btn sm" data-act="wb-cover-clear">取消</button>');
+  return wbDraft.coverUrl
+    ?'<img class="cover-thumb" src="'+esc(wbDraft.coverUrl)+'" alt="封面"><span class="pill ok">封面已就绪</span>'+remove
+    :'<span style="color:var(--mute);font-size:11.5px">未选封面（已支持微信/知乎/头条/百家号自动上传封面）</span>';
+}
+function refreshCover(){
+  persistDraft();
+  if(!$('wbCoverPreview'))return;
+  $('wbCoverPreview').innerHTML=coverMarkup();
+  updatePushButtons();
+  if(!previewDirty)paintWbPreview();
+}
+async function uploadWorkbenchCover(file){
+  // 文件读取和上传都可能乱序，取消、替换稿件、新选择都会作废旧回执。
+  coverChoice++;
+  var ticket=pendingCover={owner:wbDraft};
+  wbDraft.coverPending=true;refreshCover();
+  function current(){return pendingCover===ticket&&ticket.owner===wbDraft;}
+  try{
+    var data=await new Promise(function(resolve,reject){
+      var rd=new FileReader();
+      rd.onload=function(){resolve(rd.result);};
+      rd.onerror=rd.onabort=function(){reject(new Error('文件读取失败'));};
+      rd.readAsDataURL(file);
+    });
+    if(!current())return;
+    var resp=await post('/api/cover/upload',{dataUrl:data});
+    if(!current())return;
+    if(!resp.ok||!resp.cover||!resp.cover.name||!resp.cover.url)throw new Error(resp.error||'未收到封面');
+    wbDraft.coverUrl=resp.cover.url;wbDraft.coverFile=resp.cover.name;
+    delete wbDraft.coverPending;
+    toast('封面已上传并就绪');
+  }catch(err){if(current())toast('封面上传失败，请重新选择。'+err.message);}
+  finally{if(current()){pendingCover=null;refreshCover();}}
+}
 function viewWorkbench(){
   ensureSettingsShape();
   var themes=FMT.THEMES, curTheme=themeKey(), ty=state.settings.typo||{}, tpl=state.settings.templates||{};
@@ -2698,10 +2822,7 @@ function viewWorkbench(){
   }).join('')+'<button id="wbPasteStyle" class="tchip tchip-add'+(pastedStyle?'':' hidden')+'" data-act="wb-pasted-style" title="从刚粘贴的文章中提取主题并预览，保存后应用">提取粘贴样式</button>'+
     '<button class="tchip tchip-add" data-act="wb-style-clone" title="粘贴公众号链接或富文本，一键复刻别人的排版风格">+ 复刻风格</button>';
   var docOpts=state.docs.length?'<select class="inp" id="wbFromDoc" style="width:168px;padding:4px 7px;font-size:11.5px"><option value="">稿件库 ('+state.docs.length+' 篇)…</option>'+state.docs.map(function(d){return '<option value="'+d.id+'" '+(wbDraft.docId===d.id?'selected':'')+'>'+esc(d.title||'未命名稿件')+'</option>';}).join('')+'</select>':'';
-  var coverHtml=wbDraft.coverUrl
-    ?'<img class="cover-thumb" src="'+esc(wbDraft.coverUrl)+'" alt="封面"><span class="pill ok">封面已就绪</span><button class="btn sm ghost" data-act="wb-cover-clear">移除</button>'
-    :'<span style="color:var(--mute);font-size:11.5px">未选封面（已支持微信/知乎/头条/百家号自动上传封面）</span>';
-
+  var coverHtml=coverMarkup();
   return '<div class="wb">'+
     /* 左栏：分发站点 */
     '<section class="wb-col">'+
@@ -2885,14 +3006,15 @@ function bindWorkbenchInputs(){
       var targetId=this.value;
       var d=state.docs.filter(function(x){return x.id===targetId;})[0];
       if(!d||d.id===wbDraft.docId)return;
+      if(wbDraft.coverPending||unsaved){
+        sel.value=wbDraft.docId;toast(wbDraft.coverPending?'请先处理未完成的封面上传':'请先完成保存再切换稿件');return;
+      }
       flushPreviewSync();
       // 切换前若当前稿件已绑定其他草稿，自动把当前修改存回旧草稿防丢失
       if(wbDraft.docId&&wbDraft.docId!==d.id&&draftChanged()&&(wbDraft.raw||wbDraft.title)){
         var old=state.docs.filter(function(x){return x.id===wbDraft.docId;})[0];
         if(old){
-          old.title=wbDraft.title=wbDraft.title||'未命名稿件';old.shortTitle=wbDraft.shortTitle||'';old.author=wbDraft.author||'';old.summary=wbDraft.summary||'';
-          old.tags=wbDraft.tags||'';old.raw=wbDraft.raw||'';old.coverUrl=wbDraft.coverUrl||'';old.coverFile=wbDraft.coverFile||'';
-          old.updatedAt=wbDraft.savedAt=Date.now();persistDraft();
+          updateDocFromDraft(old);persistDraft();
           if(!await save()){sel.value=wbDraft.docId;return;}
         }
       }
@@ -2910,6 +3032,12 @@ function bindWorkbenchInputs(){
     };
     rawEl.onpaste=async function(ev){
       var data=ev.clipboardData,plain=data&&data.getData('text/plain')||'',html=data&&data.getData('text/html')||'';
+      var choice=coverChoice,canUseFirst=!wbDraft.coverPending&&!wbDraft.coverUrl;
+      function useFirstImage(url,name){
+        if(!url||!canUseFirst||choice!==coverChoice||wbDraft.coverPending||wbDraft.coverUrl)return;
+        wbDraft.coverUrl=url;wbDraft.coverFile=name;
+        $('wbCoverPreview').innerHTML=coverMarkup();
+      }
       var whole=!rawEl.value.trim()||(rawEl.selectionStart===0&&rawEl.selectionEnd===rawEl.value.length);
       // 粘贴整篇文稿才提取题名。行内粘贴仍留在光标位置。
       var rich=html&&/<(?:h[1-6]|a|img|table|blockquote|strong|b|ul|ol|pre|code|em|i|del|s|strike|mark|hr)\b|data-gl-(?:block|role)|Mso(?:Title|Heading)|role\s*=\s*["']?heading|font-weight\s*:\s*(?:bold|[6-9]\d\d)|font-style\s*:\s*italic|line-through/i.test(html);
@@ -2917,8 +3045,10 @@ function bindWorkbenchInputs(){
       if(md.trim()&&(whole||rich)&&(!data.files||!data.files.length||/!\[/.test(md))){
         ev.preventDefault();
         var before=rawEl.value,oldDraft=wbDraft,from=rawEl.selectionStart,to=rawEl.selectionEnd;
-        if(md.indexOf('data:image/')>=0)md=await uploadDataImagesInMd(md,oldDraft);
+        var staged=newDraft();
+        if(md.indexOf('data:image/')>=0)md=await uploadDataImagesInMd(md,staged);
         if(oldDraft!==wbDraft||!rawEl.isConnected||rawEl.value!==before){toast('稿件已变更，请重新粘贴');return;}
+        useFirstImage(staged.coverUrl,staged.coverFile);
         var piece=whole?FMT.splitArticleTitle(md,{title:wbDraft.title}):{raw:md};
         if(whole)rememberPastedStyle(html);
         if(whole&&piece.title){wbDraft.title=piece.title;$('wbTitle').value=piece.title;}
@@ -2953,7 +3083,7 @@ function bindWorkbenchInputs(){
       }
       if(!inserted.length){toast('粘贴图片上传失败');return;}
       if(pastingInto!==wbDraft||!rawEl.isConnected){toast('编辑页面已切换，请在目标稿件中重新粘贴');return;}
-      if(!wbDraft.coverUrl){wbDraft.coverUrl=firstMedia.url;wbDraft.coverFile=firstMedia.name;}
+      useFirstImage(firstMedia.url,firstMedia.name);
       var ins=(plain?plain+'\n':'')+'\n'+inserted.join('\n\n')+'\n';
       rawEl.setRangeText(ins,rawEl.selectionStart,rawEl.selectionEnd,'end');
       wbDraft.raw=rawEl.value;
@@ -3429,10 +3559,13 @@ function paintMediaOps(){
   if(!mediaStats){box.innerHTML='<span style="color:var(--mute);font-size:11.5px">正在扫描媒体目录…</span>';return;}
   var st=mediaStats;
   box.innerHTML='<div style="font-size:12px;line-height:1.8;color:var(--sub)">'+
-    '媒体目录共 <b>'+st.totalCount+'</b> 个文件（占用 <b>'+fmtBytes(st.totalBytes)+'</b>）<br>'+
-    '保留（含备份引用与最近 24 小时上传）：<b>'+st.usedCount+'</b> 个 · 未引用图片：<b style="color:'+(st.orphanCount?'var(--danger)':'var(--ok)')+'">'+st.orphanCount+'</b> 个（约 '+fmtBytes(st.orphanBytes)+'）</div>'+
-    '<div class="row" style="margin-top:8px"><button class="btn sm" data-act="media-refresh">重新扫描</button>'+
-    '<button class="btn sm '+(st.orphanCount?'danger':'')+'" data-act="media-cleanup" '+(st.orphanCount?'':'disabled')+'>一键清理闲置图片</button></div>';
+    '共 <b>'+st.totalCount+'</b> 张（'+fmtBytes(st.totalBytes)+'），保留 '+st.usedCount+' 张，闲置 <b>'+st.orphanCount+'</b> 张（'+fmtBytes(st.orphanBytes)+'）<br>'+
+    '回收站 <b>'+st.trashCount+'</b> 张（'+fmtBytes(st.trashBytes)+'），其中 '+st.purgeCount+' 张已满 30 天且无已知引用。<br>'+
+    '保留稿件、任务、备份、近 24 小时上传和近 7 天登记的暂存图片。离线或旧版设备的暂存稿可能遗漏。回收站图片仍可访问，不会自动删除。</div>'+
+    '<div class="row" style="margin-top:8px;flex-wrap:wrap"><button class="btn sm" data-act="media-refresh">重新扫描</button>'+
+    '<button class="btn sm" data-act="media-cleanup" '+(st.orphanCount?'':'disabled')+'>闲置图移入回收站</button>'+
+    '<button class="btn sm" data-act="media-restore" '+(st.trashCount?'':'disabled')+'>全部恢复</button>'+
+    '<button class="btn sm" data-act="media-purge" '+(st.purgeCount?'':'disabled')+'>永久删除到期图片</button></div>';
 }
 function paintBackupOps(){
   var box=$('backupOpsBody');if(!box)return;
@@ -3482,7 +3615,7 @@ function viewSettings(){
   return '<div class="panel"><h2>账号与设置</h2><p class="sub">应用自带独立浏览端窗口，登录状态保存在 NAS。使用 AI 排版时，稿件会发送给当前配置的模型服务。</p>'+
     '<div class="notice '+(on?'':'amber')+'"><b>运行状态：</b>本地服务 '+(conn.service?'正常':'异常')+' · 浏览端 '+(on?'已连接（'+(conn.browserName||'')+'，'+(conn.tabs||0)+' 个标签页）':'未连接')+
     ' · 已识别账号 '+realAccounts().length+' 个 · 最近同步 '+(conn.lastSync?fmt(conn.lastSync):'—')+(conn.lastError?'<br>提示：'+esc(conn.lastError):'')+'</div>'+
-    '<div class="row" style="margin-bottom:16px"><button class="btn primary" data-act="selftest">运行功能自检</button><button class="btn" data-act="demo-open">打开自检创作页</button><button class="btn" data-act="reopen">重开工作台窗口</button>'+
+    '<div class="row" style="margin-bottom:16px;flex-wrap:wrap"><button class="btn primary" data-act="selftest">运行功能自检</button><button class="btn" data-act="demo-open">打开自检创作页</button><button class="btn" data-act="demo-rehearse" title="仅使用本机固定样稿，不计入分发台账">模拟存稿自检</button><button class="btn" data-act="reopen">重开工作台窗口</button>'+
     '<button class="btn" data-act="wb-check-accounts">检测账号状态</button><button class="btn" data-act="demo-clean">清除自检数据</button><span id="selftestOut" style="font-size:11.5px;color:var(--sub)">'+(selfTest?(selfTest.pass?'<span style="color:var(--ok)">✓ 填表闭环通过：标题与正文已真实写入并读回</span>':'<span style="color:var(--danger)">✗ 自检失败：'+esc(JSON.stringify(selfTest.verify))+'</span>'):'')+'</span></div>'+
 
     '<div class="sec-title" id="secAi">✨ AI 智能排版模型配置 <span style="font-weight:400;color:var(--mute)">（兼容全部 OpenAI 协议服务商与本地 Ollama）</span></div>'+
@@ -3537,7 +3670,7 @@ function viewSettings(){
 
     '<div class="sec-title">NAS 媒体库瘦身 · 每日自动备份 · 安全状态</div>'+
     '<div class="ops-grid">'+
-      '<div class="ops-card"><div style="font-weight:700;font-size:12.5px;margin-bottom:6px">媒体库孤立图片清理</div><div id="mediaOpsBody"><span style="color:var(--mute);font-size:11.5px">正在扫描…</span></div></div>'+
+      '<div class="ops-card"><div style="font-weight:700;font-size:12.5px;margin-bottom:6px">图片管理与回收站</div><div id="mediaOpsBody"><span style="color:var(--mute);font-size:11.5px">正在扫描…</span></div></div>'+
       '<div class="ops-card"><div style="font-weight:700;font-size:12.5px;margin-bottom:6px">自动备份与一键恢复</div><div id="backupOpsBody"><span style="color:var(--mute);font-size:11.5px">正在读取备份…</span></div></div>'+
     '</div>'+
     '<div class="notice" style="margin-top:10px">'+
@@ -3575,7 +3708,7 @@ function openPubConfirm(keys,mode){
       '<span class="tag mid" style="flex:0 0 auto">'+pBy(k).name+'</span>'+
       '<div style="flex:1"><b>'+esc(r.title||'')+'</b><div style="color:var(--mute);margin-top:3px">'+(r.body||'').length+' 字 · 发布序列 '+n+' 步</div></div></div>';
   }).join('');
-  $('pubBody').innerHTML='<div class="notice amber" style="margin-bottom:12px"><b>这一步会真的把内容发出去，不可撤回。</b>应用会按你排列好的顺序把成稿与封面写入编辑器，再按校准过的按钮顺序点击发布。</div>'+
+  $('pubBody').innerHTML='<div class="notice amber" style="margin-bottom:12px"><b>这一步会真的把内容发出去，不可撤回。</b>应用会先填入并核对稿件，再按校准顺序发布。指定封面未核实时会停止发布。</div>'+
     '<div style="max-height:230px;overflow:auto">'+rows+'</div>'+
     '<label class="row" style="margin-top:14px;font-size:12px"><input type="checkbox" id="pubChk" style="accent-color:#b5453c"> 我已逐条核对标题、正文、封面和话题，确认发布</label>';
   $('pubGo').disabled=true;$('pubGo').style.opacity='.5';
@@ -3653,18 +3786,9 @@ document.addEventListener('change',async function(e){
     paintWorkbenchSites();
   }
   else if(id==='wbCoverFile'){
-    var coverDraft=wbDraft;
     var cf=e.target.files&&e.target.files[0];if(!cf)return;
-    var rd=new FileReader();
-    rd.onload=async function(){
-      var resp=await post('/api/cover/upload',{dataUrl:rd.result});
-      if(coverDraft!==wbDraft)return;
-      if(resp&&resp.ok&&resp.cover){
-        wbDraft.coverUrl=resp.cover.url;wbDraft.coverFile=resp.cover.name;
-        saveWbDraft();render();toast('封面已上传并就绪');
-      }else toast('封面上传失败：'+((resp&&resp.error)||'未知错误'));
-    };
-    rd.readAsDataURL(cf);e.target.value='';
+    e.target.value='';
+    await uploadWorkbenchCover(cf);
   }
   else if(id==='wbDocFile'){
     var fileDraft=wbDraft;
@@ -3725,7 +3849,15 @@ document.addEventListener('click',async function(e){
   if(a!=='pv-cmd'&&previewEditMode&&previewDirty)flushPreviewSync();
   try{
     /* --- 工作台专属动作 --- */
-    if(a==='save-retry'){if(await save()){render();toast('已保存到 NAS');}}
+    if(wbDraft.coverPending&&coverActions.includes(a)){toast('请等待封面上传完成，或重选、取消更换');return;}
+    if(a==='save-retry'){
+      var retryDoc=state.docs.find(function(d){return d.id===wbDraft.docId;});
+      if(retryDoc&&draftChanged()&&committedDocs.every(function(d){return d.id!==retryDoc.id||d.updatedAt!==retryDoc.updatedAt;})){
+        if(wbDraft.coverPending){toast('请先处理未完成的封面上传');return;}
+        updateDocFromDraft(retryDoc);persistDraft();
+      }
+      if(await save()){render();toast('已保存到 NAS');}
+    }
     else if(a==='toggle-ui-theme'){
       applyUiTheme(uiTheme==='dark'?'light':'dark');
       toast(uiTheme==='dark'?'已切换至暗夜护眼模式':'已切换至晴昼浅色模式');
@@ -3765,7 +3897,11 @@ document.addEventListener('click',async function(e){
       await copyRich(wbPreviewHtml(true),wbDraft.raw||'');
     }
     else if(a==='wb-cover-pick'){$('wbCoverFile').click();}
-    else if(a==='wb-cover-clear'){wbDraft.coverUrl='';wbDraft.coverFile='';saveWbDraft();render();toast('已移除封面');}
+    else if(a==='wb-cover-clear'||a==='wb-cover-cancel'){
+      coverChoice++;pendingCover=null;delete wbDraft.coverPending;
+      if(a==='wb-cover-clear'){wbDraft.coverUrl='';wbDraft.coverFile='';}
+      refreshCover();toast(wbDraft.coverUrl?'已沿用原封面':'已移除封面');
+    }
     else if(a==='wb-upload-doc'){$('wbDocFile').click();}
     else if(a==='wb-demo'){
       if(!replaceDraft({title:DEMO_TITLE,author:'690研究所',summary:'把重复动作变成固定动作，比找工具更有用。',tags:'效率工具, 素材管理, 自媒体',raw:DEMO_RAW}))return;
@@ -4055,15 +4191,11 @@ document.addEventListener('click',async function(e){
       var nowTs=Date.now();
       var existing=(a==='wb-save-doc'&&wbDraft.docId)?state.docs.filter(function(x){return x.id===wbDraft.docId;})[0]:null;
       if(existing){
-        existing.title=wbDraft.title||'未命名稿件';existing.shortTitle=wbDraft.shortTitle||'';existing.author=wbDraft.author||'';
-        existing.raw=wbDraft.raw||'';existing.summary=wbDraft.summary||'';existing.tags=wbDraft.tags||'';
-        existing.coverUrl=wbDraft.coverUrl||'';existing.coverFile=wbDraft.coverFile||'';
-        existing.updatedAt=nowTs;
-        wbDraft.title=existing.title;wbDraft.savedAt=nowTs;persistDraft();if(!await save())return;render();toast('已更新当前草稿');
+        updateDocFromDraft(existing);persistDraft();if(!await save())return;render();toast('已更新当前草稿');
       }else{
         var nid=uid();
         state.docs.unshift({id:nid,title:wbDraft.title||'未命名稿件',shortTitle:wbDraft.shortTitle||'',author:wbDraft.author||'',raw:wbDraft.raw||'',summary:wbDraft.summary||'',tags:wbDraft.tags||'',coverUrl:wbDraft.coverUrl||'',coverFile:wbDraft.coverFile||'',createdAt:nowTs,updatedAt:nowTs});
-        wbDraft.docId=nid;wbDraft.title=state.docs[0].title;wbDraft.savedAt=nowTs;
+        wbDraft.docId=nid;wbDraft.title=state.docs[0].title;
         persistDraft();if(!await save())return;render();toast(a==='wb-save-doc-new'?'已另存为新稿件':'已保存到稿件库');
       }
     }
@@ -4084,13 +4216,26 @@ document.addEventListener('click',async function(e){
       var msr=await post('/api/media/stats',{keepUrls:collectWbKeepUrls()});
       if(msr&&msr.ok){mediaStats=msr.stats;paintMediaOps();toast('媒体库扫描完成');}else toast(msr.error||'媒体库扫描失败');
     }
-    else if(a==='media-cleanup'){
-      if(!mediaStats||!mediaStats.orphanCount){toast('当前没有可清理的闲置图片');return;}
-      if(!confirm('确定清理 '+mediaStats.orphanCount+' 张闲置图片（约 '+fmtBytes(mediaStats.orphanBytes)+'）？正在编辑的草稿、稿件库与台账引用的图片都会自动保留。'))return;
+    else if(['media-cleanup','media-restore','media-purge'].includes(a)){
+      var act=a.slice(6),st=mediaStats,scanRevision=revision;
+      if(!st||!st.preview)return;
+      var question={
+        cleanup:'将 '+st.orphanCount+' 张闲置图移入回收站？回收站仍占用磁盘空间，可恢复。',
+        restore:'恢复回收站内的全部 '+st.trashCount+' 张图片？',
+        purge:'永久删除 '+st.purgeCount+' 张已满 30 天的无引用图片？长期离线的暂存稿可能仍在使用这些图片。'
+      }[act];
+      if(!confirm(question))return;
+      if(act==='purge'&&!confirm('图片删除后无法恢复，JSON 备份不含图片。确认永久删除？'))return;
       if(!await saveQueue)return;
-      var cl=await post('/api/media/cleanup',{keepUrls:collectWbKeepUrls(),revision:revision});
-      if(cl&&cl.ok){mediaStats=cl.stats;paintMediaOps();toast('已清理 '+cl.removed+' 张闲置图片，释放 '+fmtBytes(cl.freedBytes));}
-      else toast('清理失败：'+((cl&&cl.error)||'未知错误'));
+      var cl=await post('/api/media/'+act,{keepUrls:collectWbKeepUrls(),revision:scanRevision,preview:st.preview[act]});
+      if(cl.ok){
+        mediaStats=cl.stats;paintMediaOps();
+        toast(({cleanup:'已移入回收站',restore:'已恢复',purge:'已永久删除'})[act]+' '+cl.changed+' 张图片'+(cl.freedBytes?'，释放 '+fmtBytes(cl.freedBytes):''));
+      }else{
+        var again=await post('/api/media/stats',{keepUrls:collectWbKeepUrls()});
+        if(again.ok){mediaStats=again.stats;paintMediaOps();}
+        toast(cl.error||'图片操作失败，请重新扫描');
+      }
     }
     else if(a==='backup-now'){
       if(!await saveQueue)return;
@@ -4127,7 +4272,9 @@ document.addEventListener('click',async function(e){
       if(!wbDraft.raw.trim()){toast('先录入正文');return;}
       var qks=selectedOrderedKeys(wbSelected);
       if(!qks.length){toast('请在「分发站点」至少勾选一个平台');return;}
+      var publishingDraft=wbDraft;
       await freshRules();
+      if(wbDraft!==publishingDraft||wbDraft.coverPending){toast('稿件或封面已变动，请重新核对');return;}
       if(state.settings.allowPublish!==true){toast('一键发布默认关闭：先到「账号与设置」打开总开关');return;}
       syncWorkbenchToDraft(qks);
       var readyKeys=qks.filter(function(x){return pubReady(x);});
@@ -4159,11 +4306,18 @@ document.addEventListener('click',async function(e){
     else if(a==='syncnow'){await post('/api/syncnow',{});await poll();toast('已触发同步');}
     else if(a==='demo-open'){
       var dk=await api('/api/open?platform=wechat&demo=1');
-      if(dk.ok&&conn&&conn.vncPort)openVncModal('自检创作页（模拟公众号）','可在下方远程画面查看自动填表与封面上传效果。');
-      toast(dk.ok?'已打开自检创作页（含模拟标题/正文/封面上传/发表）':'打开失败：'+(dk.error||''));
+      if(dk.ok&&conn&&conn.vncPort)openVncModal('自检创作页（模拟公众号）','关闭远程画面，点「模拟存稿自检」即可演练。工作台的正式推送仍会前往真实平台。');
+      toast(dk.ok?'已打开本机自检页，请点「模拟存稿自检」使用固定样稿':'打开失败：'+(dk.error||''));
       await poll();
     }
     else if(a==='demo-clean'){var dc=await post('/api/demo/cleanup',{});await poll();toast(dc.ok?'自检页与演示账号已清除':dc.error);}
+    else if(a==='demo-rehearse'){
+      el.disabled=true;
+      try{
+        var demoResult=await post('/api/demo/rehearse',{platform:'wechat'});
+        toast(demoResult.ok?demoResult.detail:demoResult.error||'请先打开空白自检创作页');
+      }finally{el.disabled=false;}
+    }
     else if(a==='selftest'){$('selftestOut').textContent='正在自测…';var sr=await api('/api/selftest');selfTest=sr;render();}
     else if(a==='open'){
       var o=await api('/api/open?platform='+k);
@@ -4272,7 +4426,7 @@ document.addEventListener('click',async function(e){
     }
     else if(a==='mat-del'){state.materials=state.materials.filter(function(x){return x.id!==id;});save();render();}
     else if(a==='mat-copy'){var mm=state.materials.filter(function(x){return x.id===id;})[0];if(mm)copyText(mm.content);}
-    else if(a==='mat-use'){var mu=state.materials.filter(function(x){return x.id===id;})[0];if(mu){wbDraft=Object.assign({},wbDraft,{title:wbDraft.title||mu.title||'',raw:(wbDraft.raw?wbDraft.raw+'\n\n':'')+mu.content});saveWbDraft();view='workbench';render();toast('素材已追加到工作台正文');}}
+    else if(a==='mat-use'){var mu=state.materials.filter(function(x){return x.id===id;})[0];if(mu){Object.assign(wbDraft,{title:wbDraft.title||mu.title||'',raw:(wbDraft.raw?wbDraft.raw+'\n\n':'')+mu.content});saveWbDraft();view='workbench';render();toast('素材已追加到工作台正文');}}
     else if(a==='sch-add'){
       var st=$('schTitle').value.trim();if(!st){toast('先写排期内容');return;}
       state.schedule.unshift({id:uid(),title:st,date:$('schDate').value,platform:$('schPlat').value,note:$('schNote').value,done:false,createdAt:Date.now()});save();render();
@@ -4300,9 +4454,10 @@ document.addEventListener('click',async function(e){
           else toast(focused.ok?hint:focused.error||hint);
           return;
         }
-        var oo=await api('/api/open?platform='+to.platform);
-        if(oo.ok&&conn&&conn.vncPort)openVncModal(pBy(to.platform).name+' · 页面核对','已在 NAS 容器浏览器切到该平台，可直接核对成稿或手动发布。');
-        else toast(oo.ok?'已切换到该平台页面':'打开失败：'+(oo.error||''));
+        var oo=await post('/api/task-focus',{id:id});
+        var tip=(oo.ok?'已切回原编辑页，请核对标题、正文和封面。':oo.error||'未能定位原编辑页，请在远程浏览器自行核对。')+' 稿件「'+(to.title||to.docTitle||'未命名稿件')+'」';
+        if(conn.vncPort&&!conn.busy)openVncModal(pBy(to.platform).name+(oo.ok?' · 页面核对':' · 需自行查找'),tip);
+        else toast(tip);
       }
     }
     else if(a==='task-verify'){
@@ -4400,12 +4555,16 @@ document.addEventListener('click',async function(e){
       if(pp.mode==='one'){
         var pt=await pushTask(pp.keys[0],false);
         if(!pt||pt.status!=='filled'){toast('没能把内容写入编辑器，发布已中止');return;}
+        if(pt.coverFile&&pt.coverVerified!==true){toast('指定封面未通过核对，发布已中止，请检查原编辑页');return;}
         var pr=await post('/api/publish',{id:pt.id,confirm:true});
         if(pr.tasks)state.tasks=pr.tasks;
         toast(pr.ok?(pr.result.confirmed?'已发布：'+pr.result.reason:'已点击发布，请核对：'+pr.result.reason):'请核对发布状态：'+(pr.error||''));
       }else{
         var pts=await pushKeys(pp.keys);
         lastPushJob=null;paintConn();
+        if(pts.some(function(t){return t.coverFile&&t.coverVerified!==true;})){
+          toast('指定封面未通过核对，整批发布已中止，请检查原编辑页');return;
+        }
         var pids=pts.filter(function(t){return t.status==='filled';}).map(function(t){return t.id;});
         if(!pids.length){toast('没有内容成功写入编辑器，发布已中止');return;}
         var pb=await post('/api/publish/batch',{ids:pids,confirm:true});
@@ -5102,6 +5261,10 @@ $('mNext').onclick=async function(){
   }
   loadWbDraft(st.user);
   acceptSnapshot(st);
+  reportDraftMedia(true);
+  setInterval(function(){reportDraftMedia(true);},30*60000);
+  window.addEventListener('online',function(){reportDraftMedia(true);});
+  document.addEventListener('visibilitychange',function(){if(!document.hidden)reportDraftMedia(true);});
   if(window.setAccountUser)window.setAccountUser(st.user);
   await poll();
   // 默认勾选已登录平台；如果一个都没登录，则默认勾选前 6 个常用平台

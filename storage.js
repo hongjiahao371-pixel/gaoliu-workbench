@@ -75,7 +75,10 @@ function collectMedia(store, extras, backups) {
   const sets = { media:new Set(), cover:new Set() };
   function scan(value) {
     if (typeof value === 'string') {
-      for (const match of value.matchAll(/\/api\/(media|cover)\/([A-Za-z0-9._-]+)/g)) sets[match[1]].add(match[2]);
+      for (const match of value.matchAll(/\/api\/(media|cover)\/([A-Za-z0-9._-]+)/g)) {
+        sets[match[1]].add(match[2]);
+        if (match[1]==='cover') sets.media.add(match[2]);
+      }
     } else if (value && typeof value === 'object') {
       if (value.coverFile) {
         sets.cover.add(String(value.coverFile));

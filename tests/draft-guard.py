@@ -233,6 +233,76 @@ def run():
         assert not page.evaluate(md_fill)['bodyWritten'] and page.input_value('#editor')=='旧稿'
         md_pending = expressions(dict(markdown,delivery='fill'),pending=origin)[1]
         assert not page.evaluate(md_pending)['bodyWritten'] and page.input_value('#editor')=='旧稿'
+        # Same-document navigation on focus is earlier than the paste. No payload may follow it.
+        page.route('**/*',lambda r:r.fulfill(content_type='text/html;charset=utf-8',body='<body></body>'))
+        url='https://mp.toutiao.com/profile_v4/graphic/publish'
+        page.goto(url)
+        check(title+editor(),True)
+        page.evaluate("()=>{editor.onfocus=()=>history.replaceState({},'',location.pathname+'?article_id=404')}")
+        assert not page.evaluate(fill)['bodyWritten']
+        assert not page.input_value('#title') and not page.evaluate('events.includes("paste")')
+        assert page.locator('#editor').inner_text()==''
+        check('<div id="title" contenteditable=true></div>'+editor(),True)
+        page.evaluate("""()=>{
+            document.querySelector('#title').onfocus=()=>editor.textContent='用户修改的另一稿';
+            editor.onpaste=e=>{e.preventDefault();editor.innerHTML=e.clipboardData.getData('text/html')};
+        }""")
+        assert not page.evaluate(fill)['titleWritten'] and not page.locator('#title').inner_text()
+        assert page.locator('#editor').inner_text()=='用户修改的另一稿'
+        check(title+editor(),True)
+        assert page.evaluate(fill)['bodyWritten']
+        page.evaluate("document.body.insertAdjacentHTML('beforeend','<input id=title><div id=editor contenteditable=true>用户的另一稿</div>')")
+        assert not page.evaluate(readback).get('verified')
+        # Only the tested initial new-draft assignment may occur during paste.
+        for key,start,end,ok in [
+            ('toutiao',url,url+'?old=1',False),
+            ('toutiao',url+'?article_id=1',url+'?article_id=2',False),
+            ('toutiao',url,url+'?article_id=1',True),
+            ('zhihu','https://zhuanlan.zhihu.com/write','https://zhuanlan.zhihu.com/p/123/edit',True),
+            ('zhihu','https://zhuanlan.zhihu.com/write','https://zhuanlan.zhihu.com/p/123/edit?old=456',False),
+            ('xiaoheihe','https://creator.xiaoheihe.cn/creator/editor/draft/article/123',
+             'https://creator.xiaoheihe.cn/creator/editor/draft/article/123?draft_session_id=abcdef',True),
+            ('xiaoheihe','https://creator.xiaoheihe.cn/creator/editor/draft/article/123',
+             'https://creator.xiaoheihe.cn/creator/editor/draft/article/456?draft_session_id=abcdef',False)
+        ]:
+            page.goto(start)
+            check(title+editor()+('<div class="DraftStatusTip">刚刚 · 草稿</div>' if key=='zhihu' else ''),True)
+            page.evaluate("""end=>{editor.onpaste=e=>{
+                e.preventDefault();editor.innerHTML=e.clipboardData.getData('text/html');history.replaceState({},'',end);
+            }}""",end)
+            res=page.evaluate(expressions(dict(article,platform=key))[1])
+            assert bool(res.get('titleWritten'))==ok and page.input_value('#title')==(article['title'] if ok else ''),(key,res)
+        # Bind the original controls across the real CDP boundary. Changes between a
+        # successful readback and the save command must still prevent the click.
+        bound = json.loads(subprocess.check_output(['node','-e',"""
+          const {task,rule,href}=JSON.parse(require('fs').readFileSync(0,'utf8'));
+          const P=require('./platform'),{draftExpr}=require('./drafts');
+          const baseline=draftExpr(task.platform,'baseline');
+          const binding={href,id:baseline.match(/"id":"([a-f0-9-]+)"/)[1]};
+          console.log(JSON.stringify({
+            baseline,fill:P.fillExpr(task,rule,undefined,binding),
+            read:P.readbackExpr(task,rule,binding),save:draftExpr(task.platform,'save',binding)
+          }));
+        """], cwd=src,input=json.dumps(dict(task=article,rule=rule,href=url)),text=True))
+        for mutate,clicks in [
+            ('',1),
+            ("editor.innerHTML='<p>换稿</p>'",0),
+            ("title.value='换稿'",0),
+            ("editor.replaceWith(editor.cloneNode(true))",0),
+            ("document.body.insertAdjacentHTML('beforeend','<div id=editor contenteditable=true>另一篇</div>')",0),
+            ("history.replaceState({},'',location.pathname+'?old=1')",0),
+        ]:
+            page.goto(url)
+            check(title+editor()+'<button type=button onclick="window.clicks++">存草稿</button>',True)
+            page.evaluate("""()=>{window.clicks=0;editor.onpaste=e=>{
+                e.preventDefault();editor.innerHTML=e.clipboardData.getData('text/html');
+            }}""")
+            assert page.evaluate(bound['baseline'])['state']=='ready'
+            assert page.evaluate(bound['fill'])['bodyWritten']
+            assert page.evaluate(bound['read'])['verified']
+            page.evaluate('()=>{'+mutate+'}')
+            saved=page.evaluate(bound['save'])
+            assert page.evaluate('window.clicks')==clicks and saved['clicked']==bool(clicks),(mutate,saved)
         print('PASS',count,'offline draft guards including pending fills, delayed restores, readback and legacy filling')
         browser.close()
 

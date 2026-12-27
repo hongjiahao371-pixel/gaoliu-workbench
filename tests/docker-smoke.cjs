@@ -124,10 +124,13 @@ async function request(url,body,expected=200,cookie=session){
   let r=await request('/api/selftest');assert(r.pass&&r.pickPass,'browser selftest');
   await request('/api/open?platform=toutiao&demo=1');
   await wait(900);
-  const dr=await request('/api/tasks',{tasks:[{id:'draft-demo',platform:'toutiao',delivery:'draft',title:'模拟存稿',body:'仅本地演示',bodyHtml:'<p><strong>仅本地演示</strong></p>',rich:true}],autoOpen:false});
-  assert(dr.tasks.find(t=>t.id==='draft-demo')?.status==='draft_saved');
+  const beforeDemo=await request('/api/tasks');
+  const dr=await request('/api/demo/rehearse',{platform:'toutiao'});
+  assert(dr.ok && dr.demo && dr.detail.includes('模拟'));
+  assert.deepEqual(await request('/api/tasks'),beforeDemo);
   const events=(await request('/api/auth/me')).events;
-  assert(events.some(e=>e.action.includes('已存草稿')));
+  assert(events.some(e=>e.action.includes('模拟存稿')));
+  assert(!events.some(e=>e.action.includes('已存草稿')));
   console.log('profile, selftest, draft, audit OK');
   await request('/api/auth/logout',{});
   await request('/api/status',null,401,owner);

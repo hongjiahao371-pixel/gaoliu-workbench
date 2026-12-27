@@ -137,7 +137,11 @@ def run(url, data):
         expect(page.locator('#vncSub')).to_contain_text('手动发布测试')
         click(page, 'vnc-close')
         assert focused == [{'id': ids['wechat']}]
-        print('OK 混合推送、四站回执、按任务打开微信原标签')
+        receipt.locator(f'[data-act="task-open"][data-id="{ids["zhihu"]}"]').click()
+        expect(page.locator('#vncSub')).to_contain_text('已切回原编辑页')
+        click(page, 'vnc-close')
+        assert focused[-1] == {'id': ids['zhihu']}
+        print('OK 混合推送、四站回执、按任务定位微信草稿和知乎仅填入稿')
 
         click(page, 'pushres-dispatch')
         ledger = page.locator('.ledger')
