@@ -100,8 +100,8 @@ test('后台推送与同步推送、重填、清空、导入、变更状态、�
   assert.equal(disk().tasks[0].status, 'pending');
   await Promise.all([
     api('tasks', { tasks:[sample('b')] }, 409), api('tasks/start', { tasks:[sample('c')] }, 409),
-    api('fill-pending', {}, 409), api('tasks/clear', { tasksRevision }, 409), api('demo/cleanup', {}, 409),
-    api('task-status', { id:'a', status:'done' }, 409), api('backup/import', { revision, docs:[] }, 409),
+    api('fill-pending', { tasksRevision }, 409), api('tasks/clear', { tasksRevision }, 409), api('demo/cleanup', {}, 409),
+    api('task-status', { id:'a', status:'done', tasksRevision }, 409), api('backup/import', { revision, docs:[] }, 409),
     api('publish', { id:'a', confirm:true }, 409)
   ]);
   assert.equal(editor.writes, 1);
@@ -127,17 +127,17 @@ test('推送失败不自动重填，手动重试复用编号并重置失败状�
   editor.fail = false;
   await api('syncnow', {});
   assert.equal(editor.writes, 1);
-  const retried = await api('tasks', { retryId:'a' });
+  const retried = await api('tasks', { retryId:'a', tasksRevision:first.tasksRevision });
   assert.equal(retried.tasks.length, 1);
   assert.equal(retried.tasks[0].status, 'filled');
   assert.ok(retried.tasks[0].filledAt);
   editor.fail = true;
-  const again = await api('tasks', { retryId:'a' });
+  const again = await api('tasks', { retryId:'a', tasksRevision:retried.tasksRevision });
   assert.equal(again.tasks[0].status, 'pending');
   assert.ok(!again.tasks[0].filledAt);
   editor.fail = false;
-  await api('tasks', { tasks:[sample('b')] });
-  assert.equal((await api('fill-pending', {})).attempted, 0);
+  const { tasksRevision } = await api('tasks', { tasks:[sample('b')] });
+  assert.equal((await api('fill-pending', { tasksRevision })).attempted, 0);
   assert.deepEqual(disk().tasks.map(t => t.status), ['filled','pending']);
   assert.equal(editor.writes, 4);
 });
@@ -169,11 +169,12 @@ test('点击前先落盘待核对，待审核不算发布，批量去重且阻�
   assert.equal(disk().tasks[0].status, 'publish_unknown');
   assert.ok(!disk().tasks[0].publishedAt);
   await api('publish', { id:'a', confirm:true }, 409);
-  await api('tasks', { retryId:'a' }, 409);
-  await api('task-status', { id:'a', status:'done' });
-  await api('task-status', { id:'a', status:'undo' });
+  const { tasksRevision } = await api('tasks');
+  await api('tasks', { retryId:'a', tasksRevision }, 409);
+  const marked = await api('task-status', { id:'a', status:'done', tasksRevision });
+  const restored = await api('task-status', { id:'a', status:'undo', tasksRevision:marked.tasksRevision });
   assert.equal(disk().tasks[0].status, 'publish_unknown');
-  assert.equal((await api('fill-pending', {})).attempted, 0);
+  assert.equal((await api('fill-pending', { tasksRevision:restored.tasksRevision })).attempted, 0);
   assert.equal(editor.writes + editor.clicks, 2);
 });
 
@@ -183,7 +184,7 @@ test('仅明确新增的成功信号可标记已发布，不接受冲突信号�
   editor.after = '发布成功';
   assert.equal((await api('publish', { id:'a', confirm:true })).result.confirmed, true);
   assert.equal(disk().tasks[0].status, 'published');
-  await api('tasks', { retryId:'a' }, 409);
+  await api('tasks', { retryId:'a', tasksRevision:(await api('tasks')).tasksRevision }, 409);
   await api('publish', { id:'a', confirm:true }, 409);
   await api('tasks', { tasks:[sample('b')] });
   editor.after = '发布成功 发布失败';
@@ -193,14 +194,36 @@ test('仅明确新增的成功信号可标记已发布，不接受冲突信号�
   assert.equal(vm.runInNewContext(expr, { document, location:{ href:'https://example.test/new' }, window:{} }).successText, '');
 });
 
-test('过期台账不能清空；正常清空前留存可恢复快照', async t => {
+test('缺失或过期的台账版本不能重试、补填、标记或覆盖后续任务', async t => {
+  const { api, disk, editor } = await start(t);
+  const old = await api('tasks');
+  const live = await api('tasks', { tasks:[sample()], tasksRevision:old.tasksRevision });
+  assert.ok(live.tasksRevision && live.tasksRevision !== old.tasksRevision);
+  for (const tasksRevision of [undefined, old.tasksRevision]) {
+    for (const route of ['tasks', 'tasks/start'])
+      await api(route, { retryId:'a', tasksRevision }, 409);
+    await api('task-status', { id:'a', status:'done', tasksRevision }, 409);
+    await api('fill-pending', { tasksRevision }, 409);
+    await api('tasks/clear', { tasksRevision }, 409);
+  }
+  await api('tasks/start', { tasks:[sample('b')], tasksRevision:old.tasksRevision }, 409);
+  assert.deepEqual(disk().tasks, live.tasks);
+  assert.equal((await api('tasks')).tasksRevision, live.tasksRevision);
+  assert.equal(editor.writes, 1);
+  assert.equal(editor.clicks, 0);
+});
+
+test('过期台账不能清空，正常清空前留存可恢复快照', async t => {
   const { api, disk, data } = await start(t);
   const old = await api('tasks');
   await api('tasks', { tasks:[sample()] });
   await api('tasks/clear', { tasksRevision:old.tasksRevision }, 409);
   assert.equal(disk().tasks.length, 1);
   const current = await api('tasks');
-  await api('tasks/clear', { tasksRevision:current.tasksRevision });
+  const cleared = await api('tasks/clear', { tasksRevision:current.tasksRevision });
+  assert.deepEqual(cleared.tasks, []);
+  assert.ok(cleared.tasksRevision && cleared.tasksRevision !== current.tasksRevision);
+  assert.equal((await api('tasks')).tasksRevision,cleared.tasksRevision);
   assert.deepEqual(disk().tasks, []);
   const backups = path.join(data, 'backups');
   const name = fs.readdirSync(backups).find(f => f.startsWith('pre_restore_'));

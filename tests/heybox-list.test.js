@@ -14,6 +14,8 @@ async function trial(mode) {
   const page = {id:'original',url:mode==='old'?site+'/editor/edit/article/123':draft};
   const source = {...page};
   let opened,reads=0,clicks=0,closed=[],calls=0,reopened=0,readbacks=0;
+  let probes=0,firstPass=0,saves=0;
+  const delayed=mode.startsWith('delay-');
   const copyUrl=site+'/editor/edit/article/987';
   const shown = innerText => ({offsetWidth:60,offsetHeight:20,checkVisibility:()=>true,innerText});
   const row = title => ({...shown(''),querySelector:sel=>({...shown({
@@ -36,9 +38,20 @@ async function trial(mode) {
     async activate(id){assert.equal(id,source.id);},
     async evaluate(pg,expr) {
       if(expr.includes('"phase":"save"')){
+        saves++;
+        if(delayed && saves===1) return {state:'waiting',clicked:false,awaitingControl:true};
         clicks++;
         source.url=list;
         return {state:'waiting',clicked:mode!=='noclick'};
+      }
+      if(expr.includes('"phase":"probe"')){
+        assert.equal(clicks,0);
+        probes++;
+        if (mode==='delay-timeout'||probes===1) return {state:'waiting',clicked:false,awaitingControl:true};
+        if (mode==='delay-ambiguous') return {state:'manual',clicked:false};
+        if (mode==='delay-already') return {state:'waiting',clicked:true,controlReady:true};
+        if (mode==='delay-unsure') return {state:'waiting',controlReady:true};
+        return {state:'waiting',clicked:false,controlReady:true};
       }
       if(expr.includes('"phase":"check"')) return {state:'manual'};
       if(expr.includes('function fillInEditor')) {
@@ -47,7 +60,8 @@ async function trial(mode) {
           assert.match(expr,/"checkOnly":true/);
           return {verified:mode!=='truncated',layoutWarning:'行距'};
         }
-        return {verified:mode!=='mismatch',layoutWarning:'字号'};
+        firstPass++;
+        return {verified:mode!=='mismatch' && !(mode==='delay-changed'&&firstPass>1),layoutWarning:'字号'};
       }
       if(expr.includes('function images(')) {
         const body={offsetWidth:100,innerText:mode==='blank'?'':'内容',querySelectorAll:()=>mode==='extra'?[{}]:[]};
@@ -66,7 +80,12 @@ async function trial(mode) {
   const ctx={PF,cdp,findDraftTab:async()=>source,sleep:async()=>{},require:require('node:module').createRequire(require.resolve('../app'))};
   vm.runInNewContext(section,ctx);
   const result=await ctx.savePlatformDraft(task,page,PF.pBy('xiaoheihe'),{id:'a'},()=>{});
-  assert.equal(clicks,mode==='mismatch'?0:1);
+  assert.equal(clicks,mode==='mismatch'||(delayed&&mode!=='delay-ok')?0:1);
+  if (delayed) {
+    assert.equal(saves,mode==='delay-ok'?2:1);
+    assert.equal(firstPass,['delay-ok','delay-changed'].includes(mode)?2:1);
+    assert.equal(probes,mode==='delay-timeout'?12:2);
+  } else assert.equal(probes,0);
   if(['noclick','mismatch','old'].includes(mode)) assert.equal(calls,0);
   assert.ok(reopened<=1);
   assert.deepEqual(closed,opened && !['reuse','redirect','wrong-route','blank','extra','truncated'].includes(mode)?['copy']:[]);
@@ -81,6 +100,11 @@ async function trial(mode) {
 }
 test('小黑盒回到草稿箱后独立核对新稿，只点击一次',async()=>{
   assert.equal(await trial('ok'),true);
+});
+test('小黑盒等待按钮仅做只读检查，就绪后复核正文才允许首次点击并独立回读',async()=>{
+  assert.equal(await trial('delay-ok'),true);
+  for (const mode of ['delay-timeout','delay-ambiguous','delay-already','delay-unsure','delay-changed'])
+    assert.equal(await trial(mode),false,mode);
 });
 test('未点击、旧页、旧条目、重复标题或两页结果不一致，不能确认',async()=>{
   for(const mode of ['noclick','mismatch','old','redirect','reuse','stale','video','dialog','duplicate','copy','original','offline','button','wrong-route','blank','extra','truncated'])

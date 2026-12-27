@@ -79,12 +79,14 @@ function normalizeSettings(previous, patch) {
 const WRITING_NOTE = '正在写入平台，保存结果待核对，请勿重复推送';
 const QUEUED_NOTE = '任务已接收，如中断请先核对平台再手动重试';
 // 内存队列不会随台账恢复。仅替换旧进度提示，保留任务状态、时间与人工核对记录。
-function restoredTasks(tasks) {
+function restoredTasks(tasks, fromBackup=false) {
   return tasks.map(t => {
     if (t.status === 'draft_unknown' && t.note === WRITING_NOTE)
       return { ...t, note:'上次写入已中断，保存结果未知，请先核对平台草稿箱，勿重复推送' };
     if (t.status === 'pending' && t.note === QUEUED_NOTE)
       return { ...t, note:'上次分发已中断，未收到处理结果，请先核对平台再手动重试' };
+    if (fromBackup && t.status === 'pending' && !t.note)
+      return { ...t, note:'来自备份，未自动写入。请核对平台后手动重试' };
     return t;
   });
 }
@@ -96,6 +98,10 @@ function checkRevision(b) {
   if (!b.revision || b.revision !== editableRevision(store)) {
     throw invalid('稿件或设置已有更新。请先导出本页副本，再刷新并核对修改。', 409);
   }
+}
+function checkTasksRevision(b) {
+  if (b.tasksRevision !== tasksRevision)
+    throw invalid('分发台账已有更新，请核对最新结果后再操作',409);
 }
 function storeResponse() {
   return { ok:true, store:publicStore(store), rules, revision:editableRevision(store), tasksRevision };
@@ -232,16 +238,17 @@ function ensureDailyBackup() {
     console.log('[稿流] 自动备份失败:', e.message);
   }
 }
-function restoreBackup(parsed, fromFile) {
+function restoreBackup(parsed, fromFile, request) {
   if (fillBusy) throw invalid('分发进行中，请完成后再恢复', 409);
   if (!Array.isArray(parsed?.docs)) throw invalid('备份缺少稿件列表');
   checkCollections(parsed);
+  if (parsed.tasks) checkTasksRevision(request);
   const next = { ...store };
   for (const key of collections) if (parsed[key]) next[key] = parsed[key];
   if (parsed.settings) next.settings = normalizeSettings(fromFile ? {} : store.settings, parsed.settings);
   createBackup('pre_restore');
   if (parsed.tasks) {
-    next.tasks = restoredTasks(next.tasks);
+    next.tasks = restoredTasks(next.tasks,true);
     compactTasksInPlace(next.tasks);
   }
   if (parsed.rules) save(F_RULES, parsed.rules);
@@ -251,6 +258,7 @@ function restoreBackup(parsed, fromFile) {
     throw err;
   }
   if (parsed.rules) rules = parsed.rules;
+  if (parsed.tasks) draftTabs.clear();
   return { ...storeResponse(), backups:listBackups() };
 }
 function scanMediaFolder(dir, refSet, graceMs) {
@@ -1810,6 +1818,57 @@ async function findDraftTab(task) {
   const pg = (await cdp.pages()).find(p => p.id === binding.id && sameDraftPlatform(p,task.platform));
   return pg || null;
 }
+// 标签可被用户拿来编辑另一篇。只在写入结束时记录页面指纹，不落盘平台网址、
+// 令牌或额外正文。定位时再次比对，不能确定时只打开该平台的列表。
+async function draftPageFingerprint(pg, task) {
+  if (!pg || !task.title) return null;
+  const url = new URL(pg.url);
+  if (url.origin === 'http://127.0.0.1:'+PORT && url.pathname === '/__demo') return pg.url;
+  if (url.protocol !== 'https:') return null;
+  function fingerprint(fields, title, href) {
+    if (location.href !== href || !fields?.title || !fields.body) return null;
+    const val = e => (e.CodeMirror?.getValue?.() ?? e.value ?? e.innerText ?? '').trim();
+    if (val(fields.title) !== title) return null;
+    const body = val(fields.body);
+    if (!body) return null;
+    const images=Array.from(fields.body.querySelectorAll('img:not(.ProseMirror-separator)'),img=>img.currentSrc||img.src);
+    if (images.some(src=>!src || !/^https:\/\//i.test(src))) return null;
+    return [body, images];
+  }
+  const fields='('+PF.findEditors.toString()+')('+JSON.stringify(mergedRule(task.platform))+',true,'+!!task.rich+',true)';
+  const proof = await cdp.evaluate(pg,'('+fingerprint.toString()+')('+fields+',...'+JSON.stringify([task.title.trim(),pg.url])+')',4000);
+  if (!Array.isArray(proof)) return null;
+  return crypto.createHash('sha256').update(JSON.stringify([pg.url,proof])).digest('hex');
+}
+async function locatePlatformDraft(task) {
+  const binding = draftTabs.get(task.id);
+  if (binding?.fingerprint && binding.task === task) {
+    const pg = await findDraftTab(task);
+    if (pg && await draftPageFingerprint(pg,task).catch(()=>null) === binding.fingerprint &&
+        (await findDraftTab(task))?.url === pg.url && await cdp.activate(pg.id) !== false)
+      return {ok:true};
+  }
+  if (task.delivery !== 'draft' || !['draft_saved','draft_unknown','done'].includes(task.status))
+    throw invalid('未能核对原标签页，请在平台草稿箱按标题查找',409);
+  const pages = await cdp.pages();
+  const listUrls = {
+    zhihu:'https://www.zhihu.com/creator/manage/creation/draft?type=article',
+    toutiao:'https://mp.toutiao.com/profile_v4/manage/draft',
+    baijiahao:'https://baijiahao.baidu.com/builder/rc/content',
+    xiaoheihe:'https://creator.xiaoheihe.cn/creator/drafts'
+  };
+  let list = listUrls[task.platform];
+  if (task.platform === 'wechat') {
+    const tokens = new Set(pages.map(p=>wechatTabContext(p)?.token).filter(Boolean));
+    if (tokens.size !== 1) throw invalid('请先确认公众号登录账号，再到草稿箱按标题查找',409);
+    list='https://mp.weixin.qq.com/cgi-bin/appmsg?begin=0&count=10&type=77&action=list_card&token='+[...tokens][0]+'&lang=zh_CN';
+  }
+  if (!list || typeof list !== 'string') throw invalid('原标签页已关闭或已换稿，请在平台草稿箱按标题查找',409);
+  const existing=pages.find(pg=>pg.url===list);
+  if (existing ? await cdp.activate(existing.id) === false : !await cdp.openTab(list))
+    throw invalid('未能打开平台草稿列表，请在平台内按标题查找',409);
+  return {ok:true,draftList:true,management:task.platform==='baijiahao'};
+}
 function configuredDraft(key) { return store.settings.deliveryModes?.[key] === 'draft'; }
 function manualOnly(t) { return t.delivery === 'draft' || configuredDraft(t.platform); }
 
@@ -2187,6 +2246,26 @@ async function savePlatformDraft(task, page, rule, baseline, onStep, delivered =
       if (!result?.awaitingIdle || result.clicked !== false) break;
     }
   }
+  // 仅限同一文档明确返回“没有点击、控件未就绪”。probe 只读，超时或无法
+  // 唯一确认控件时不发送第二个动作，控件出现后也必须重新核对整篇稿件。
+  if (result?.state === 'waiting' && result.clicked === false && result.awaitingControl === true) {
+    onStep('等待存草稿按钮可用…');
+    const deadline = Date.now() + 6000;
+    for (let i=0; i<12 && Date.now()<deadline; i++) {
+      await sleep(400);
+      if (Date.now() >= deadline) break;
+      result = await cdp.evaluate(await current(),draftExpr(task.platform,'probe',baseline),4000);
+      if (result?.state !== 'waiting' || result.clicked !== false) break;
+      if (result.awaitingControl === true || (task.platform === 'baijiahao' && result.awaitingIdle === true)) continue;
+      if (result.controlReady !== true || Date.now() >= deadline) break;
+      const fresh = await cdp.evaluate(await current(),PF.readbackExpr(delivered,rule),6000);
+      if (fresh?.verified !== true) return {ok:false,reason:'等待存稿期间标题或正文已变化，未点击存草稿'};
+      const target = await current();
+      if (Date.now() >= deadline) break;
+      result = await cdp.evaluate(target,draftExpr(task.platform,'save',baseline),6500);
+      break;
+    }
+  }
   if (result?.state === 'waiting') onStep(result.clicked ? '已点存草稿，正在等待保存回执…' : '正在等待平台自动保存…');
   // 知乎写入后往往先分配文章地址，封面和自动保存会晚于正文。延长只读观察，不再次点击。
   const zhihu = task.platform === 'zhihu';
@@ -2232,12 +2311,13 @@ async function savePlatformDraft(task, page, rule, baseline, onStep, delivered =
 
 async function fillOne(task, opts) {
   opts = opts || {};
+  const protectExisting = !!opts.protectExisting;
   if (task.markdown && /!\[[^\]\n]*\]\(\s*<?\/api\/(?:media|cover)\//i.test(task.body || '')) {
     return { ok:false, reason:'Markdown 配图使用本地路径，平台无法访问。请先替换为平台可访问的图片链接，未写入编辑器' };
   }
   const onStep = typeof opts.onStep === 'function' ? opts.onStep : function () {};
-  const allowAutoOpen = opts.autoOpen !== undefined ? !!opts.autoOpen : (store.settings.autoOpenOnPush !== false);
-  let page = await pageFor(task.platform, true, task.delivery === 'draft');
+  const allowAutoOpen = !protectExisting && (opts.autoOpen !== undefined ? !!opts.autoOpen : store.settings.autoOpenOnPush !== false);
+  let page = await pageFor(task.platform, true, task.delivery === 'draft' || protectExisting);
   let autoOpenedNote = '';
   if (!page && allowAutoOpen) {
     const op = await ensurePlatformTabOpen(task.platform, onStep);
@@ -2245,15 +2325,22 @@ async function fillOne(task, opts) {
     if (op.needsLogin) return { ok: false, reason: '已自动打开页面，但尚未登录，请先在远程浏览器扫码登录' };
     if (op.autoOpened && page) autoOpenedNote = '已自动打开创作页';
   }
-  if (!page) return { ok: false, reason: '该平台创作页还没在浏览端打开' };
+  if (!page) return { ok: false, reason: protectExisting ? '补填时未找到创作页，请打开空白编辑页后手动重试' : '该平台创作页还没在浏览端打开' };
 
   const rule = mergedRule(task.platform);
   const drafting = task.delivery === 'draft';
-  if (drafting) {
+  let pendingDocument;
+  if (drafting || protectExisting) {
     onStep('检查空白编辑页，保护已有稿件…');
     page = await selectDraftEditor(task,page,rule,allowAutoOpen,onStep);
+    if (protectExisting) {
+      // 页面可能在准备配图时原址刷新。只允许在预检过的同一份文档中补填。
+      pendingDocument = await cdp.evaluate(page, 'performance.timeOrigin', 3000);
+      if (!Number.isFinite(pendingDocument) || pendingDocument <= 0)
+        return {ok:false,reason:'无法确认补填页面，未写入'};
+    }
     // 后台标签的编辑器和图片可能不渲染，平台也可能只保存标题。
-    if (page.url.startsWith('https:') && await cdp.activate(page.id) === false)
+    if (drafting && page.url.startsWith('https:') && await cdp.activate(page.id) === false)
       return {ok:false,reason:'无法激活本次草稿页，未写入'};
   } else if (task.platform === 'wechat') {
     onStep('正在进入微信公众号图文编辑页…');
@@ -2371,11 +2458,16 @@ async function fillOne(task, opts) {
     }
     const fields = await cdp.evaluate(page, PF.editorCheckExpr(fillTask, rule), 6000);
     if (!fields || fields.error) return { ok:false, reason:(fields?.error || '无法核对编辑器') + '。未写入内容' };
-    if (drafting) {
+    if (drafting || protectExisting) {
       const current = (await cdp.pages()).find(p => p.id === page.id);
-      if (!sameDraftPlatform(current,task.platform)) return {ok:false,reason:'目标页面已切换，未写入'};
+      if (!sameDraftPlatform(current,task.platform) || (protectExisting && current.url !== page.url))
+        return {ok:false,reason:'目标页面已切换，未写入'};
       const safe = await cdp.evaluate(page, require('./draft_guard').guardExpr(task,rule),5000);
       if (!safe?.empty) return {ok:false,reason:safe?.reason || '不能确认空白稿件，未写入'};
+      if (protectExisting && (manualOnly(task) || (opts.background && !store.settings.autoFill)))
+        return {ok:false,reason:'补填设置已变化，未写入，请核对后手动重试'};
+    }
+    if (drafting) {
       if (task.platform === 'toutiao' && task.coverFile && page.url.startsWith('https://mp.toutiao.com/')) {
         blankCoverDoc = await cdp.evaluate(page,
           'location.origin==="https://mp.toutiao.com" && location.pathname==="/profile_v4/graphic/publish" && !document.querySelector(".article-cover img") && performance.timeOrigin',3000);
@@ -2394,7 +2486,7 @@ async function fillOne(task, opts) {
       if (draftTabs.size > 300) draftTabs.delete(draftTabs.keys().next().value);
     }
     onStep(task.platform === 'wechat' ? '正在写入并核对公众号正文，通过后填写标题…' : '正在写入标题与排版正文…');
-    const r = await cdp.evaluate(page, PF.fillExpr(fillTask, rule), 90000);
+    const r = await cdp.evaluate(page, PF.fillExpr(fillTask, rule, pendingDocument), 90000);
     if (!r) return { ok: false, reason: '页面没有返回结果，请核对编辑页' };
     if (r.reason) {
       const reason = r.wechatBlocked ? r.reason : '排版核对未通过：' + r.reason + '。请到平台编辑页核对，未执行发布';
@@ -2427,7 +2519,10 @@ async function fillOne(task, opts) {
     }
     let filled = r.filled || 0;
     let coverPending = !!task.coverFile && !firstCover;
-    if (coverPending) {
+    if (coverPending && protectExisting) {
+      // 标题和正文为空不代表封面为空。补填不调用可能替换旧图的封面控件。
+      detail.push('补填未操作封面，请在平台核对并手动选择');
+    } else if (coverPending) {
       const cov = IMP.resolveCoverFile(DATA, task.coverFile) || IMP.resolveMediaFile(DATA, task.coverFile);
       if (cov) {
         try {
@@ -2499,6 +2594,12 @@ async function attemptFill(task, opts) {
   }
   task.updatedAt = Date.now();
   save(F_STORE, store);
+  if (task.delivery === 'draft') {
+    const binding = draftTabs.get(task.id);
+    if (binding?.task === task) {
+      binding.fingerprint = await findDraftTab(task).then(pg=>draftPageFingerprint(pg,task)).catch(()=>null);
+    }
+  }
   return r;
 }
 async function fillPending(force) {
@@ -2511,9 +2612,13 @@ async function fillPending(force) {
       seen.add(t.platform);
       if (t.status !== 'pending' || manualOnly(t)) continue;
       if (!force && (!t.createdAt || Date.now() - t.createdAt > 7200000 || t.note)) continue;
-      if (!force && !await pageFor(t.platform, true)) continue;
+      if (!force && (!store.settings.autoFill || !await pageFor(t.platform, true))) continue;
+      // 写入可能已触发平台自动保存。先持久化处理中标记，进程中断后不重复补填。
+      t.note = QUEUED_NOTE;
+      t.updatedAt = Date.now();
+      save(F_STORE,store);
       attempted++;
-      if ((await attemptFill(t, { autoOpen:false })).ok) filled++;
+      if ((await attemptFill(t, { autoOpen:false, protectExisting:true, background:!force })).ok) filled++;
     }
     return { attempted, filled };
   });
@@ -2521,12 +2626,15 @@ async function fillPending(force) {
 
 function prepareIncoming(b) {
   requireIdle();
+  // 新任务兼容没有版本号的客户端。改写旧任务必须基于当前台账。
+  if (b.retryId || b.tasksRevision != null) checkTasksRevision(b);
   let tasks;
   if (b.retryId) {
     const old = store.tasks.find(t => t.id === b.retryId);
     if (!old) throw invalid('任务已不存在，请刷新台账', 404);
     if (!['pending','filled'].includes(old.status)) throw invalid('已发布或待核对的任务不能重新填入', 409);
-    tasks = [{ ...old }];
+    // 缺少 delivery 的历史记录是仅填入任务，不能因设置改变而升级为平台存稿。
+    tasks = [{ ...old, delivery:old.delivery || 'fill' }];
   } else {
     tasks = b.tasks;
     if (!Array.isArray(tasks) || !tasks.length) throw invalid('没有任务');
@@ -2537,19 +2645,36 @@ function prepareIncoming(b) {
   for (const t of tasks) {
     if (!PF.pBy(t.platform) || !(t.body || t.bodyHtml || '').trim()) throw invalid('平台无效或缺少稿件正文');
     if (t.delivery != null && !['draft','fill'].includes(t.delivery)) throw invalid('不支持的推送方式');
-    if (configuredDraft(t.platform) && t.delivery === 'fill') throw invalid('该平台已设为存草稿，请刷新后再推送',409);
+    if (configuredDraft(t.platform) && t.delivery === 'fill')
+      throw invalid(b.retryId?'旧任务只允许填入，该平台已改为存草稿。请回工作台确认推送方式后重新推送':'该平台已设为存草稿，请刷新后再推送',409);
     t.delivery = t.delivery || (configuredDraft(t.platform) ? 'draft' : 'fill');
     if (t.delivery === 'draft') {
       if (PF.pBy(t.platform).kind !== 'article') throw invalid('动态站点只支持填入编辑器');
       if (!String(t.title || '').trim()) throw invalid('请先填写草稿标题');
     }
-    for (const key of ['draftSavedAt','previousStatus','publishedAt','publishSteps']) delete t[key];
+  }
+  // 内联图片在台账中保存为媒体路径。先统一表示，避免同一张图片绕过查重。
+  compactTasksInPlace(tasks);
+  const copies=[];
+  for (const t of tasks) {
+    if (t.delivery === 'draft') {
+      const prior = store.tasks.find(old=>old.id!==t.id && old.platform===t.platform && old.delivery==='draft' &&
+        ['draft_saved','draft_unknown'].includes(old.status) && old.title===t.title &&
+        (old.coverFile||'')===(t.coverFile||'') && (old.bodyHtml||old.body)===(t.bodyHtml||t.body));
+      if (prior && (b.tasksRevision!==tasksRevision || !Array.isArray(b.confirmedCopies) || !b.confirmedCopies.includes(prior.id)))
+        copies.push(prior.id);
+    }
+    for (const key of ['draftSavedAt','manualDraftAt','previousStatus','publishedAt','publishSteps']) delete t[key];
     t.status = 'pending';
     t.createdAt = t.createdAt || Date.now();
     t.note = QUEUED_NOTE;
     delete t.filledAt;
   }
-  compactTasksInPlace(tasks);
+  if (copies.length) {
+    const conflict=invalid('已有同一稿件的存稿记录。请先核对草稿箱，避免重复推送',409);
+    conflict.duplicateDrafts=copies;
+    throw conflict;
+  }
   commitStore({ ...store, tasks:tasks.concat(store.tasks.filter(t => t.id !== b.retryId)) });
   return tasks;
 }
@@ -2567,20 +2692,35 @@ function createPushJob(tasks) {
 async function runPush(tasks, autoOpen, job, actor) {
   return withEditorLock(async () => {
     const results = Object.create(null);
-    for (const [index, t] of tasks.entries()) {
-      const item = job?.items[index];
-      if (item) Object.assign(item, { state:'running', step:'准备推送…' });
-      const r = await attemptFill(t, { autoOpen, onStep:msg => { if (item) item.step = msg; } });
-      results[t.id] = r;
-      if (actor) {
-        const label=t.delivery==='draft' ? (r.draftSaved?'已存草稿':t.status==='draft_unknown'?'草稿待核对':'存稿未完成') : '填入编辑器';
-        auth.audit(actor, PF.pBy(t.platform).name+' · '+label, !!r.ok);
+    try {
+      for (const [index, t] of tasks.entries()) {
+        const item = job?.items[index];
+        if (item) Object.assign(item, { state:'running', step:'准备推送…' });
+        const r = await attemptFill(t, { autoOpen, onStep:msg => { if (item) item.step = msg; } });
+        results[t.id] = r;
+        if (actor) {
+          const label=t.delivery==='draft' ? (r.draftSaved?'已存草稿':t.status==='draft_unknown'?'草稿待核对':'存稿未完成') : '填入编辑器';
+          auth.audit(actor, PF.pBy(t.platform).name+' · '+label, !!r.ok);
+        }
+        if (item) {
+          Object.assign(item, { outcome:t.status, ok:r.ok, state:r.ok ? 'done' : 'failed', step:r.ok ? '已完成' : '未完成', detail:t.note });
+          job.done++;
+          if (r.ok) job.okCount++;
+        }
       }
-      if (item) {
-        Object.assign(item, { outcome:t.status, ok:r.ok, state:r.ok ? 'done' : 'failed', step:r.ok ? '已完成' : '未完成', detail:t.note });
-        job.done++;
-        if (r.ok) job.okCount++;
+    } catch (err) {
+      // 可能已经触发了编辑器自动保存。停止余下任务，保留已确认的结果，绝不重放。
+      for (const [i,t] of tasks.entries()) {
+        const item=job?.items[i];
+        if (t.note === QUEUED_NOTE || t.note === WRITING_NOTE) t.note=restoredTasks([t])[0].note;
+        if (item && ['running','queued'].includes(item.state)) {
+          const queued=item.state==='queued';
+          Object.assign(item,{state:'failed',step:queued?'未执行':'已中断',outcome:t.status,
+            detail:queued?'前一项处理中断，未执行。请先核对台账。':t.note});
+        }
       }
+      save(F_STORE,store);
+      throw err;
     }
     if (job) Object.assign(job, { status:'done', finishedAt:Date.now() });
     return results;
@@ -2940,7 +3080,7 @@ const server = http.createServer(async function (req, res) {
       const fp = path.join(BACKUP_DIR, name);
       if (!fs.existsSync(fp)) return reply({ ok: false, error: '找不到该备份文件' }, 404);
       checkRevision(b);
-      return reply(restoreBackup(load(fp, null), true));
+      return reply(restoreBackup(load(fp, null), true, b));
     }
     if (p === '/api/media/upload' && req.method === 'POST') {
       const b = await body(req, 36 * 1024 * 1024);
@@ -3093,7 +3233,7 @@ const server = http.createServer(async function (req, res) {
       const activeJob = Array.from(pushJobs.values()).find(job => job.status === 'running');
       return reply({
         activeJob,
-        ok: true, service: true, version:'2.5.9', tasksRevision, busy:fillBusy, browser: alive, browserName: browserName, tabs: tabs,
+        ok: true, service: true, version:'2.6.0', tasksRevision, busy:fillBusy, browser: alive, browserName: browserName, tabs: tabs,
         dockerMode: DOCKER_MODE, vncPort: VNC_PORT, authEnabled: auth.enabled,
         vncProtected: !!VNC_PORT && auth.enabled,
         backupCount: bks.length, lastBackupAt: bks.length ? bks[0].mtime : 0,
@@ -3127,35 +3267,29 @@ const server = http.createServer(async function (req, res) {
     if (p === '/api/backup/import' && req.method === 'POST') {
       const b = await body(req, 96 * 1024 * 1024);
       checkRevision(b);
-      return reply(restoreBackup(b, false));
+      return reply(restoreBackup(b, false, b));
     }
     if (p === '/api/tasks' && req.method === 'GET') return reply({ ok: true, tasks: store.tasks, tasksRevision });
     if (p === '/api/task-focus' && req.method === 'POST') {
       const b = await body(req);
       const t = store.tasks.find(x=>x.id===b.id);
       if (!t) throw invalid('任务不存在',404);
-      return reply(await withEditorLock(async () => {
-        const pg = await findDraftTab(t);
-        if (!pg && t.platform === 'zhihu' && t.delivery === 'draft' &&
-            ['draft_saved','draft_unknown'].includes(t.status)) {
-          // 原标签已丢失时只去文章草稿列表，不打开新文或猜测同名稿件。
-          const listUrl = 'https://www.zhihu.com/creator/manage/creation/draft?type=article';
-          const list = await cdp.findPage(p => p.url === listUrl);
-          if (list ? await cdp.activate(list.id) === false : !await cdp.openTab(listUrl))
-            throw invalid('未能打开知乎文章草稿箱，请在平台内按标题核对',409);
-          return {ok:true,draftList:true};
-        }
-        if (!pg) throw invalid('原标签页已关闭或浏览器已重启，请在平台草稿箱按标题查找',409);
-        if (await cdp.activate(pg.id) === false) throw invalid('未能切换至原标签，请到平台草稿箱核对',409);
-        return {ok:true};
-      }));
+      return reply(await withEditorLock(()=>locatePlatformDraft(t)));
     }
     if (p === '/api/task-status' && req.method === 'POST') {
       const b = await body(req);
       requireIdle();
+      checkTasksRevision(b);
       const t = store.tasks.find(x => x.id === b.id);
       if (!t) throw invalid('任务不存在', 404);
-      if (b.status === 'done' && ['pending','filled','draft_saved','draft_unknown','publish_unknown'].includes(t.status)) {
+      const before = { ...t };
+      if (b.status === 'verified' && t.delivery==='draft' && t.status==='draft_unknown') {
+        t.status='draft_saved';
+        t.manualDraftAt=Date.now();
+      } else if (b.status==='unverify' && t.delivery==='draft' && t.status==='draft_saved' && t.manualDraftAt) {
+        t.status='draft_unknown';
+        delete t.manualDraftAt;
+      } else if (b.status === 'done' && ['pending','filled','draft_saved','draft_unknown','publish_unknown'].includes(t.status)) {
         t.previousStatus = t.status;
         t.status = 'done';
       } else if (b.status === 'undo' && t.status === 'done') {
@@ -3163,8 +3297,13 @@ const server = http.createServer(async function (req, res) {
         delete t.previousStatus;
       } else throw invalid('任务状态已变更，请刷新后核对', 409);
       t.updatedAt = Date.now();
-      save(F_STORE, store);
-      return reply({ ok:true, tasks:store.tasks });
+      try { save(F_STORE, store); }
+      catch (err) {
+        for (const k of Object.keys(t)) if (!(k in before)) delete t[k];
+        Object.assign(t,before);
+        throw err;
+      }
+      return reply({ ok:true, tasks:store.tasks, tasksRevision });
     }
     if (p === '/api/accounts/manual' && req.method === 'POST') {
       const b = await body(req);
@@ -3200,12 +3339,12 @@ const server = http.createServer(async function (req, res) {
       const incoming = prepareIncoming(b);
       if (p === '/api/tasks') {
         const results = await runPush(incoming, b.autoOpen, null, req);
-        return reply({ ok:true, results, tasks:store.tasks });
+        return reply({ ok:true, results, tasks:store.tasks, tasksRevision });
       }
       const job = createPushJob(incoming);
-      runPush(incoming, b.autoOpen, job, req).catch(err => {
+      runPush(incoming, b.autoOpen, job, req).catch(() => {
         job.status = 'failed';
-        job.error = '处理已中断，请核对台账及平台页面。' + err.message;
+        job.error = '处理已中断，请核对台账和平台草稿箱。剩余任务未自动重试。';
         job.finishedAt = Date.now();
         lastError = job.error;
       });
@@ -3214,11 +3353,13 @@ const server = http.createServer(async function (req, res) {
     if (p === '/api/push-progress' && req.method === 'GET') {
       const job = pushJobs.get(u.searchParams.get('jobId'));
       if (!job) throw invalid('找不到推送任务进度', 404);
-      return reply({ ok:true, job, tasks:job.status === 'done' ? store.tasks : undefined, tasksRevision });
+      return reply({ ok:true, job, tasks:job.status !== 'running' ? store.tasks : undefined, tasksRevision });
     }
     if (p === '/api/fill-pending' && req.method === 'POST') {
+      const b=await body(req);
+      checkTasksRevision(b);
       const result = await fillPending(true);
-      return reply({ ok:true, tasks:store.tasks, ...result });
+      return reply({ ok:true, tasks:store.tasks, tasksRevision, ...result });
     }
     if (p === '/api/reopen') {
       if (!(await cdp.reachable())) return reply({ ok: false, error: '浏览端窗口未连接' });
@@ -3249,10 +3390,11 @@ const server = http.createServer(async function (req, res) {
     if (p === '/api/tasks/clear' && req.method === 'POST') {
       const b = await body(req);
       requireIdle();
-      if (b.tasksRevision !== tasksRevision) throw invalid('分发台账已有更新，请刷新核对后再清空', 409);
+      checkTasksRevision(b);
       createBackup('pre_restore');
       commitStore({ ...store, tasks:[] });
-      return reply({ ok:true });
+      draftTabs.clear();
+      return reply({ ok:true, tasks:[], tasksRevision });
     }
 
     /* --- 一键发布：必须总开关打开 + 前端二次确认 + 内容已填入 --- */
@@ -3395,6 +3537,8 @@ const server = http.createServer(async function (req, res) {
 
     return reply({ ok: false, error: 'not found' }, 404);
   } catch (e) {
+    if (e.statusCode===409 && e.duplicateDrafts)
+      return reply({ok:false,error:e.message,duplicateDrafts:e.duplicateDrafts,tasksRevision},409);
     return reply({ ok: false, error: e.message }, e.statusCode || 500);
   }
 });

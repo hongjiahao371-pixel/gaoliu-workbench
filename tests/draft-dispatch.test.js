@@ -44,7 +44,8 @@ async function start(t, { settings = {}, tasks = [] } = {}) {
   const pages = [tab('toutiao'), tab('baijiahao'), tab('bilibili')];
   const record = (page, action) => {
     const platform = PF.matchPlatform(page.url)?.key;
-    calls.push({ action, page:page.id, status:disk().find(t => t.platform === platform)?.status });
+    const task = disk().find(t => t.platform === platform);
+    calls.push({ action, page:page.id, status:task?.status, note:task?.note });
   };
   class CDP {
     async reachable() { return true; }
@@ -55,6 +56,15 @@ async function start(t, { settings = {}, tasks = [] } = {}) {
     async evaluate(page, expr) {
       if (expr === 'scrape') return null;
       if (expr === 'fields') return {};
+      if (expr === 'performance.timeOrigin') return 1234;
+      if (expr.startsWith('window.__glMediaPool') || expr.startsWith('window["__glChunkTmp"]')) {
+        if (expr.startsWith('window.__glMediaPool[')) {
+          record(page,'media');
+          editor.onMedia?.();
+        }
+        return true;
+      }
+      if (expr.includes('function fingerprint(')) return editor.fingerprint;
       record(page, expr);
       switch (expr) {
         case 'guard': return editor.probe?.(page) || { empty:editor.empty, reason:editor.empty ? '' : '原稿未清空' };
@@ -78,6 +88,13 @@ async function start(t, { settings = {}, tasks = [] } = {}) {
   const app = path.join(__dirname, '..', 'app.js');
   const loadApp = createRequire(app);
   const mocks = {
+    './storage':{...loadApp('./storage'),save(file,value) {
+      if(file===store && editor.interrupt && value.tasks[0]?.status==='draft_saved') {
+        editor.interrupt=false;
+        throw new Error('synthetic private path');
+      }
+      return loadApp('./storage').save(file,value);
+    }},
     './cdp':{ CDP },
     './draft_guard':{ guardExpr:() => 'guard' },
     './drafts':{ draftExpr:(key, phase, base) => {
@@ -85,7 +102,7 @@ async function start(t, { settings = {}, tasks = [] } = {}) {
       return phase;
     } },
     './platform':{ ...PF, scrapeExpr:() => 'scrape', editorCheckExpr:() => 'fields',
-      fillExpr:() => 'fill', readbackExpr:() => 'readback' },
+      fillExpr:(task,rule,origin) => { editor.fillOrigin = origin; return 'fill'; }, readbackExpr:() => 'readback' },
     http:{ createServer(handler) {
       server.on('request', handler);
       return { on() {}, listen() {} };
@@ -109,7 +126,7 @@ async function start(t, { settings = {}, tasks = [] } = {}) {
     return result;
   }
   const actions = key => calls.filter(c => !key || c.page === 'tab-' + key).map(c => c.action);
-  return { api, disk, editor, calls, actions, pages, tab };
+  return { api, disk, editor, calls, actions, pages, tab, data };
 }
 
 test('仅存草稿无需开启一键发布，先落盘待核对再写入，同一页面明确回执后才算保存', async t => {
@@ -130,10 +147,10 @@ test('仅存草稿无需开启一键发布，先落盘待核对再写入，同�
   assert.equal(calls.find(c => c.action === 'fill').status, 'draft_unknown');
   assert.equal(calls.find(c => c.action === 'save').status, 'draft_unknown');
   await api('tasks', { tasks:[sample()] }, 409);
-  await api('tasks', { retryId:'a' }, 409);
-  await api('task-status', { id:'a', status:'done' });
+  await api('tasks', { retryId:'a', tasksRevision:r.tasksRevision }, 409);
+  const marked = await api('task-status', { id:'a', status:'done', tasksRevision:r.tasksRevision });
   assert.equal(disk()[0].status, 'done');
-  await api('task-status', { id:'a', status:'undo' });
+  await api('task-status', { id:'a', status:'undo', tasksRevision:marked.tasksRevision });
   assert.equal(disk()[0].status, 'draft_saved');
 });
 
@@ -142,9 +159,119 @@ test('平台已自动存好时无需再点击草稿按钮，台账保留手动�
   editor.save = { state:'saved', clicked:false, reason:'平台已自动保存' };
   await api('tasks', { tasks:[sample()] });
   assert.equal(disk()[0].status, 'draft_saved');
+  await api('task-status', { id:'a', status:'unverify', tasksRevision:(await api('tasks')).tasksRevision }, 409);
   await api('publish', { id:'a', confirm:true }, 409);
   assert.equal((await api('publish/batch', { ids:['a'], confirm:true })).results[0].ok, false);
   assert.equal(disk()[0].status, 'draft_saved');
+});
+
+test('人工核实可撤销，保留原始存稿记录，不伪造平台回执或触发发布', async t => {
+  const { api, editor, disk, actions } = await start(t);
+  editor.check = { state:'failed', reason:'存稿结果未知' };
+  const initial = await api('tasks', { tasks:[sample()] });
+  const before = actions();
+  const original = disk()[0];
+  assert.equal(original.status, 'draft_unknown');
+  const mark = (status,rev,http=200) => api('task-status',{ id:'a',status,tasksRevision:rev },http);
+  const verified = await mark('verified', initial.tasksRevision);
+  assert.ok(verified.tasksRevision && verified.tasksRevision !== initial.tasksRevision);
+  const manual = disk()[0];
+  assert.equal(manual.status, 'draft_saved');
+  assert.ok(manual.manualDraftAt);
+  assert.equal(manual.draftSavedAt, undefined);
+  assert.equal(manual.note, original.note);
+  await mark('unverify', initial.tasksRevision, 409);
+  await mark('verified', verified.tasksRevision, 409);
+  await api('publish', { id:'a',confirm:true }, 409);
+  const done = await mark('done', verified.tasksRevision);
+  assert.equal(disk()[0].previousStatus, 'draft_saved');
+  const undo = await mark('undo', done.tasksRevision);
+  assert.equal(disk()[0].manualDraftAt, manual.manualDraftAt);
+  const restored = await mark('unverify', undo.tasksRevision);
+  assert.deepEqual({ ...disk()[0],updatedAt:original.updatedAt }, original);
+  assert.equal((await api('tasks')).tasksRevision, restored.tasksRevision);
+  assert.deepEqual(actions(), before);
+});
+
+for (const status of ['draft_unknown','draft_saved']) {
+  test(status+' 有同篇存稿记录时重试旧待办也要明确确认原稿编号', async t=>{
+    const original = { ...sample('A'),status:'pending',note:'上次失败' };
+    const tasks = [{ ...original,id:'B',status }, original];
+    const {api,disk,actions} = await start(t,{tasks});
+    const retry = { retryId:'A',tasksRevision:(await api('tasks')).tasksRevision };
+    await api('tasks',retry,409);
+    await api('tasks/start',{...retry,confirmedCopies:['A']},409);
+    assert.deepEqual(disk(),tasks);
+    assert.deepEqual(actions(),[]);
+    const r=await api('tasks',{...retry,confirmedCopies:['B']});
+    assert.equal(r.results.A.ok,true);
+    assert.deepEqual(disk().map(t=>[t.id,t.status]),[['A','draft_saved'],['B',status]]);
+    assert.equal(actions().filter(a=>a==='fill').length,1);
+  });
+
+  test(status + ' 同文重建须携带本次台账版本和原稿编号，确认一次只生效一次', async t => {
+    const prior = { ...sample(), status };
+    const { api, disk, actions } = await start(t, { tasks:[prior] });
+    const copy = { ...sample(), id:'copy', manualDraftAt:42, previousStatus:'done', publishedAt:42 };
+    const { tasksRevision } = await api('tasks');
+    const payload = { tasks:[copy], confirmedCopies:['a'] };
+    await api('tasks', { tasks:[copy] }, 409);
+    await api('tasks/start', payload, 409);
+    await api('tasks', { ...payload, tasksRevision, confirmedCopies:['other'] }, 409);
+    assert.deepEqual(disk(), [prior]);
+    assert.deepEqual(actions(), []);
+    const accepted = await api('tasks', { ...payload, tasksRevision });
+    assert.equal(accepted.tasks[0].status, 'draft_saved');
+    for (const field of ['manualDraftAt','publishedAt','previousStatus'])
+      assert.equal(accepted.tasks[0][field], undefined);
+    const replay = { tasks:[{ ...copy,id:'again' }], confirmedCopies:['a'] };
+    await api('tasks', { ...replay, tasksRevision }, 409);
+    await api('tasks', { ...replay, tasksRevision:accepted.tasksRevision }, 409);
+    assert.equal(actions().filter(a=>a==='fill').length,1);
+    assert.equal(actions().filter(a=>a==='save').length,1);
+    const changed = { ...copy,id:'edit',bodyHtml:'<p>改过的正文</p>' };
+    await api('tasks', { tasks:[changed],tasksRevision:accepted.tasksRevision });
+    assert.deepEqual(disk().map(t=>t.id), ['edit','copy','a']);
+  });
+}
+
+test('历史待办未指定推送方式，平台改为草稿后禁止重试时静默转为存稿',async t=>{
+  const legacy = { ...sample(), status:'pending',note:'上次未打开编辑器' };
+  delete legacy.delivery;
+  const {api,disk,actions}=await start(t,{tasks:[legacy],settings:{deliveryModes:{toutiao:'draft'}}});
+  const {tasksRevision}=await api('tasks');
+  await api('tasks',{retryId:'a',tasksRevision},409);
+  assert.deepEqual(disk(),[legacy]);
+  assert.deepEqual(actions(),[]);
+});
+
+test('同一正文图在新请求中使用内联格式时也要匹配已有存稿',async t=>{
+  const old = { ...sample(), status:'draft_saved',bodyHtml:'<p>测试正文</p><img src="/api/media/old.jpg">' };
+  const {api,actions,disk,data}=await start(t,{tasks:[old]});
+  fs.mkdirSync(path.join(data,'media'),{recursive:true});
+  const picture = Buffer.from([255,216,255,217]);
+  fs.writeFileSync(path.join(data,'media','old.jpg'),picture);
+  const copy = { ...old,id:'copy',bodyHtml:old.bodyHtml.replace('/api/media/old.jpg','data:image/jpeg;base64,'+picture.toString('base64')) };
+  const conflict=await api('tasks',{tasks:[copy]},409);
+  assert.deepEqual(conflict.duplicateDrafts,[old.id]);
+  assert.equal(conflict.tasksRevision,(await api('tasks')).tasksRevision);
+  assert.deepEqual(actions(),[]);
+  assert.deepEqual(disk(),[old]);
+});
+
+test('存稿回执落盘异常时保留已存状态，剩余任务终止且不重放',async t=>{
+  const {api,editor,disk,actions}=await start(t);
+  editor.interrupt=true;
+  const {jobId}=await api('tasks/start',{tasks:[sample(),sample('b','baijiahao')]});
+  const {job,tasks}=await api('push-progress?jobId='+jobId);
+  assert.equal(job.status,'failed');
+  assert.doesNotMatch(job.error,/private path/);
+  assert.deepEqual(job.items.map(x=>x.step),['已中断','未执行']);
+  assert.equal(tasks[0].status,'draft_saved');
+  assert.match(tasks[1].note,/已中断/);
+  assert.deepEqual(disk(),tasks);
+  assert.deepEqual(actions('baijiahao'),[]);
+  assert.equal(actions('toutiao').filter(a=>a==='save').length,1);
 });
 
 test('混合队列逐平台区分草稿、只填入和未指定模式的旧客户端', async t => {
@@ -183,11 +310,12 @@ test('编辑器已写入但随后回读正文不一致时，不点击存草稿�
   assert.equal(disk()[0].status, 'draft_unknown');
   assert.ok(disk()[0].note);
   assert.ok(!actions().includes('save'));
-  await api('tasks', { retryId:'a' }, 409);
-  await api('task-status', { id:'a', status:'done' });
-  await api('task-status', { id:'a', status:'undo' });
+  const {tasksRevision} = await api('tasks');
+  await api('tasks', { retryId:'a', tasksRevision }, 409);
+  const marked = await api('task-status', { id:'a', status:'done', tasksRevision });
+  const restored = await api('task-status', { id:'a', status:'undo', tasksRevision:marked.tasksRevision });
   assert.equal(disk()[0].status, 'draft_unknown');
-  assert.equal((await api('fill-pending', {})).attempted, 0);
+  assert.equal((await api('fill-pending', { tasksRevision:restored.tasksRevision })).attempted, 0);
 });
 
 for (const [name, response] of [
@@ -207,7 +335,7 @@ for (const [name, response] of [
     const batch = await api('publish/batch', { ids:['a'], confirm:true });
     assert.equal(batch.results[0].ok, false);
     await api('syncnow', {});
-    await api('tasks', { retryId:'a' }, 409);
+    await api('tasks', { retryId:'a', tasksRevision:(await api('tasks')).tasksRevision }, 409);
     assert.equal(actions().filter(a => a === 'fill').length, 1);
     assert.equal(actions().filter(a => a === 'save').length, 1);
   });
@@ -224,12 +352,13 @@ test('重启或还原备份后的历史进度提示改为已中断，保留状�
   assert.match(loaded[0].note, /已中断.*勿重复推送/);
   assert.match(loaded[1].note, /已中断.*手动重试/);
   assert.deepEqual(loaded.map((t,i) => i<2 ? {...t,note:tasks[i].note} : t), tasks);
-  const { store, revision } = await api('store');
+  const { store, revision, tasksRevision } = await api('store');
   assert.deepEqual(store.tasks, loaded);
   assert.deepEqual(disk(), tasks);
   await api('syncnow', {});
-  await api('tasks', { retryId:'a' }, 409);
-  const restored = await api('backup/import', { docs:[], tasks, revision });
+  await api('tasks', { retryId:'a', tasksRevision:(await api('tasks')).tasksRevision }, 409);
+  await api('backup/import', { docs:[], tasks, revision },409);
+  const restored = await api('backup/import', { docs:[], tasks, revision, tasksRevision });
   assert.deepEqual(restored.store.tasks, loaded);
   await api('syncnow', {});
   assert.deepEqual(disk(), loaded);
@@ -244,17 +373,68 @@ test('草稿保存中保持编辑器锁，完成后可切回原标签；原标�
   assert.match((await api('tasks')).tasks[0].note, /^正在写入平台/);
   assert.equal((await api('status')).busy, true);
   await api('tasks', { tasks:[sample('b')] }, 409);
-  await api('task-status', { id:'a', status:'done' }, 409);
+  await api('task-status', { id:'a', status:'done', tasksRevision:(await api('tasks')).tasksRevision }, 409);
   editor.resume();
   assert.equal((await api('push-progress?jobId=' + jobId)).job.status, 'done');
   pages.unshift(tab('toutiao','other'));
   assert.equal((await api('task-focus', { id:'a' })).ok, true);
   const index = pages.findIndex(p => p.id === 'tab-toutiao');
+  const opened = [];
+  editor.newTab = url => { opened.push(url); pages.push({ id:'draft-list', url }); return 'draft-list'; };
+  pages[index].url += '&article=other';
+  assert.equal((await api('task-focus', { id:'a' })).draftList, true);
   pages[index].url = tab('baijiahao').url;
-  await api('task-focus', { id:'a' }, 409);
+  assert.equal((await api('task-focus', { id:'a' })).draftList, true);
   pages.splice(index, 1);
-  await api('task-focus', { id:'a' }, 409);
-  assert.deepEqual(calls.filter(c => c.action === 'activate').map(c => c.page), ['tab-toutiao']);
+  assert.equal((await api('task-focus', { id:'a' })).draftList, true);
+  assert.deepEqual(opened, ['https://mp.toutiao.com/profile_v4/manage/draft']);
+  assert.deepEqual(calls.filter(c => c.action === 'activate').map(c => c.page), ['tab-toutiao','draft-list','draft-list']);
+});
+
+test('同一网址的编辑器已更换文章，原稿定位退回该平台列表',async t=>{
+  const {api,editor,pages,calls,disk}=await start(t);
+  pages[0].url='https://mp.toutiao.com/profile_v4/graphic/publish';
+  editor.fingerprint=['测试正文',['https://example.invalid/one']];
+  await api('tasks',{tasks:[sample()]});
+  assert.equal(disk()[0].status,'draft_saved');
+  assert.equal((await api('task-focus',{id:'a'})).draftList,undefined);
+  const opened=[], n=calls.length;
+  editor.newTab=url=>{opened.push(url);return 'list';};
+  for (const proof of [['不同正文',editor.fingerprint[1]],['测试正文',['https://example.invalid/two']],null]) {
+    editor.fingerprint=proof;
+    assert.equal((await api('task-focus',{id:'a'})).draftList,true);
+  }
+  assert.deepEqual(opened,Array(3).fill('https://mp.toutiao.com/profile_v4/manage/draft'));
+  assert.ok(!calls.slice(n).some(c=>['activate','save','fill'].includes(c.action)));
+  assert.ok(!JSON.stringify(disk()).includes('mp.toutiao.com'));
+});
+
+test('重启后仅打开原平台受支持的草稿列表，公众号无会话或多账号时拒绝猜测',async t=>{
+  const tasks = ['wechat','xiaoheihe','baijiahao','bilibili'].map(key=>({
+    ...sample(key,key),status:key==='xiaoheihe'?'done':'draft_unknown'
+  }));
+  const {api,pages,editor,actions,disk}=await start(t,{tasks});
+  const opened=[];
+  editor.newTab=url=>{opened.push(url);return 'list';};
+  await api('task-focus',{id:'bilibili'},409);
+  await api('task-focus',{id:'wechat'},409);
+  pages.push({id:'wx1',url:'https://mp.weixin.qq.com/cgi-bin/home?token=111'},
+    {id:'wx2',url:'https://mp.weixin.qq.com/cgi-bin/home?token=222'});
+  await api('task-focus',{id:'wechat'},409);
+  assert.deepEqual(opened,[]);
+  pages.pop();
+  const wx=await api('task-focus',{id:'wechat'});
+  assert.equal(wx.draftList,true);
+  assert.ok(!JSON.stringify(wx).includes('111'));
+  assert.equal((await api('task-focus',{id:'xiaoheihe'})).draftList,true);
+  assert.equal((await api('task-focus',{id:'baijiahao'})).management,true);
+  assert.deepEqual(opened,[
+    'https://mp.weixin.qq.com/cgi-bin/appmsg?begin=0&count=10&type=77&action=list_card&token=111&lang=zh_CN',
+    'https://creator.xiaoheihe.cn/creator/drafts',
+    'https://baijiahao.baidu.com/builder/rc/content'
+  ]);
+  assert.deepEqual(actions(),[]);
+  assert.deepEqual(disk(),tasks);
 });
 
 test('收到保存提示后原稿被平台或人工改动，二次回读应降级为待核对', async t => {
@@ -271,12 +451,15 @@ test('收到保存提示后原稿被平台或人工改动，二次回读应降�
 
 for (const delivery of ['draft', 'fill']) {
   test('同一标签被后续任务复用，旧稿不能激活新稿 ' + delivery, async t => {
-    const { api, disk, calls } = await start(t);
+    const { api, disk, calls, editor } = await start(t);
     await api('tasks', { tasks:[sample()] });
     assert.equal(disk()[0].status, 'draft_saved');
     await api('tasks', { tasks:[{ ...sample('b'), delivery }] });
     assert.equal(disk()[0].status, delivery === 'draft' ? 'draft_saved' : 'filled');
-    await api('task-focus', { id:'a' }, 409);
+    const opened = [];
+    editor.newTab = url => { opened.push(url); return 'draft-list'; };
+    assert.equal((await api('task-focus', { id:'a' })).draftList, true);
+    assert.deepEqual(opened, ['https://mp.toutiao.com/profile_v4/manage/draft']);
     assert.ok(!calls.some(c => c.action === 'activate'));
     if (delivery === 'draft') assert.equal((await api('task-focus', { id:'b' })).ok, true);
   });
@@ -300,6 +483,72 @@ test('旧备份中的待处理草稿即使没有失败备注也禁止后台重�
   assert.deepEqual(actions(), []);
   assert.equal(disk()[0].status, 'pending');
 });
+
+function pendingFill() {
+  return { ...sample(), delivery:'fill', createdAt:Date.now(), status:'pending', note:'' };
+}
+
+test('恢复备份中无备注的待补填任务，台账保留但即使有空编辑器也不自动写入',async t=>{
+  const { api,disk,actions }=await start(t);
+  const {revision,tasksRevision}=await api('store');
+  const restored=await api('backup/import',{docs:[],tasks:[pendingFill()],revision,tasksRevision});
+  assert.match(restored.store.tasks[0].note,/来自备份/);
+  await api('syncnow',{});
+  assert.deepEqual(actions(),[]);
+  assert.deepEqual(disk(),restored.store.tasks);
+});
+
+test('后台补填和批量补填都保留旧稿，后台遇阻后不循环，显式仅填入仍可操作', async t => {
+  const { api, disk, actions, editor } = await start(t, { tasks:[pendingFill()] });
+  editor.empty = false;
+  await api('syncnow', {});
+  assert.deepEqual(actions(), ['guard']);
+  assert.match(disk()[0].note, /原稿未清空/);
+  const batch = await api('fill-pending', { tasksRevision:(await api('tasks')).tasksRevision });
+  assert.equal(batch.attempted, 1);
+  assert.equal(batch.filled, 0);
+  editor.empty = true;
+  await api('syncnow', {});
+  assert.deepEqual(actions(), ['guard','guard']);
+  editor.empty = false;
+  const explicit = await api('tasks', { retryId:'a',tasksRevision:batch.tasksRevision });
+  assert.equal(explicit.tasks[0].status,'filled');
+  assert.equal(editor.fillOrigin,undefined);
+  assert.deepEqual(actions(), ['guard','guard','fill']);
+});
+
+test('准备配图期间恢复了旧稿，补填写入前再检查且不重试', async t => {
+  const task = { ...pendingFill(), bodyHtml:'<p>测试正文</p><img src="/api/media/demo.jpg">' };
+  const { api, disk, editor, data, actions } = await start(t, { tasks:[task] });
+  fs.mkdirSync(path.join(data,'media'),{recursive:true});
+  fs.writeFileSync(path.join(data,'media','demo.jpg'), Buffer.from([255,216,255,217]));
+  editor.onMedia = () => { editor.empty = false; };
+  await api('syncnow', {});
+  assert.match(disk()[0].note,/原稿未清空/);
+  assert.equal(disk()[0].status,'pending');
+  await api('syncnow', {});
+  assert.deepEqual(actions(), ['guard','guard','media','guard']);
+});
+
+for (const background of [true,false]) {
+  test((background ? '后台' : '批量') + '仅向空白编辑页补填，先持久化防重标记，保留封面且不点击存稿',async t=>{
+    const task = { ...pendingFill(),coverFile:'keep.png' };
+    const { api, disk, editor, actions, calls } = await start(t,{tasks:[task],settings:{autoFill:background}});
+    if (background) await api('syncnow',{});
+    else {
+      const {tasksRevision} = await api('tasks');
+      const batch = await api('fill-pending',{tasksRevision});
+      assert.equal(batch.filled,1);
+      assert.equal(batch.attempted,1);
+      assert.notEqual(batch.tasksRevision,tasksRevision);
+    }
+    assert.equal(disk()[0].status,'filled');
+    assert.match(disk()[0].note,/未操作封面/);
+    assert.equal(editor.fillOrigin,1234);
+    assert.deepEqual(actions(),['guard','guard','guard','fill']);
+    assert.match(calls.at(-1).note,/任务已接收/);
+  });
+}
 
 test('草稿模式编辑器填入不完整时不再尝试存草稿，避免生成半篇稿件', async t => {
   const { api, actions, editor, disk } = await start(t);
@@ -354,7 +603,7 @@ test('封面缺失时保留草稿回执，突出待核对项，不触发重推',
     assert.equal(result.status, 'draft_saved');
     assert.match(result.note,layoutWarning ? /^排版和封面待核对，加粗保留 2\/3/ : /^封面待核对/);
     assert.match(result.note,/封面文件已缺失/);
-    await api('tasks',{retryId:task.id},409);
+    await api('tasks',{retryId:task.id,tasksRevision:(await api('tasks')).tasksRevision},409);
   }
   assert.equal(actions().filter(a=>a==='save').length,2);
 });

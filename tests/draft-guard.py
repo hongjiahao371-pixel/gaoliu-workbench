@@ -10,13 +10,13 @@ markdown = dict(platform="juejin", delivery="draft", title="我的文章", body=
 post = dict(platform="weibo", delivery="draft", title="", body="新内容")
 rule = dict(editorTitle=["#title"], editorBody=["#editor"])
 
-def expressions(task, selectors=rule):
+def expressions(task, selectors=rule, pending=None):
     return json.loads(subprocess.check_output(['node','-e',"""
-        const {task,rule}=JSON.parse(require('fs').readFileSync(0,'utf8'));
+        const {task,rule,pending}=JSON.parse(require('fs').readFileSync(0,'utf8'));
         const P=require('./platform'), G=require('./draft_guard');
         const r=rule || P.pBy(task.platform);
-        console.log(JSON.stringify([G.guardExpr(task,r),P.fillExpr(task,r),P.readbackExpr(task,r)]));
-    """], cwd=src, input=json.dumps(dict(task=task,rule=selectors)), text=True))
+        console.log(JSON.stringify([G.guardExpr(task,r),P.fillExpr(task,r,pending ?? undefined),P.readbackExpr(task,r)]));
+    """], cwd=src, input=json.dumps(dict(task=task,rule=selectors,pending=pending)), text=True))
 
 def run():
     guard, fill, readback = expressions(article)
@@ -184,14 +184,33 @@ def run():
             check(heading+body,False,g)
             assert not page.evaluate(w)['bodyWritten'] and not page.evaluate('events.includes("paste")')
 
+        # A pending fill checks the same editor without entering draft-save mode.
+        origin = page.evaluate('performance.timeOrigin')
+        pending = dict(article,delivery='fill')
+        _, auto_fill, auto_read = expressions(pending,pending=origin)
+        assert 'function checkEmpty' in auto_fill and '"draft":false' in auto_fill
+        assert 'function checkEmpty' not in auto_read
+        for previous in [title+editor('保留这段旧稿'),title+editor('<img data-src="old">'),
+                         '<input id="title" value="已有标题">'+editor()]:
+            check(previous,False)
+            assert not page.evaluate(auto_fill)['bodyWritten']
+            assert page.evaluate('!changes && !events.length')
+        check(title+editor(),True)
+        stale = expressions(pending,pending=origin-100)[1]
+        assert '页面已切换' in page.evaluate(stale)['reason']
+        assert page.evaluate('!changes && !events.length')
+        assert page.evaluate(auto_fill)['bodyWritten']
+        assert page.evaluate(auto_read)['verified']
+        assert not page.evaluate(auto_fill)['bodyWritten']
+
         # First check is not a reservation. Delayed restores after focus and during native-paste fallback must be protected.
-        for delay in (0,180):
+        for write, delay in [(fill,0),(fill,180),(auto_fill,0),(auto_fill,180)]:
             check(title+editor(),True)
             page.evaluate("""delay => {
                 const el=document.getElementById("editor");
                 el.addEventListener('focus',()=>setTimeout(()=>el.textContent='自动恢复的旧稿',delay),{once:true});
             }""", delay)
-            r=page.evaluate(fill)
+            r=page.evaluate(write)
             assert not r['bodyWritten'] and page.locator('#editor').inner_text()=='自动恢复的旧稿',r
             assert not page.input_value('#title')
         check(title+editor(),True)
@@ -212,7 +231,9 @@ def run():
         assert page.evaluate(legacy_fill)['bodyWritten']
         check(title+'<textarea id="editor">旧稿</textarea>',False,md_guard)
         assert not page.evaluate(md_fill)['bodyWritten'] and page.input_value('#editor')=='旧稿'
-        print('PASS',count,'offline draft guards including delayed editor restores, readback and legacy filling')
+        md_pending = expressions(dict(markdown,delivery='fill'),pending=origin)[1]
+        assert not page.evaluate(md_pending)['bodyWritten'] and page.input_value('#editor')=='旧稿'
+        print('PASS',count,'offline draft guards including pending fills, delayed restores, readback and legacy filling')
         browser.close()
 
 if __name__=='__main__':

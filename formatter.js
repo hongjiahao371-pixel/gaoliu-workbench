@@ -374,21 +374,63 @@
     });
   }
 
+  // Markdown 的第一层缩进是四列。仅去掉这一层，后面的空格和制表符属于代码。
+  var codeIndent = /^(?: {4}| {0,3}\t)/;
+  var codeFence = /^( {0,3})(`{3,}|~{3,})(.*)$/;
+  function startsIndentedCode(line) {
+    if (!codeIndent.test(line)) return false;
+    var content = line.trim();
+    // 原稿也可能来自按 Tab 缩进的中文文档，保留普通段落和已有的列表等结构。
+    if (!content || /^(?:[-*+]\s+|\d+\.\s+|>|!\[|\||([-*_])\1{2,}$)/.test(content)) return false;
+    return !/[\u3400-\u9fff]/.test(content) ||
+      /^(?:#|\/\/|\/\*|[{}<]|[\w$.]+\(|(?:const|let|var|return|echo|print|export)\s|[\w$.]+\s*=)/.test(content);
+  }
+
+  // 解析和一键排版共用结束位置。围栏内的短围栏、空行和字面 Markdown 不能再次解析。
+  function readCodeBlock(lines, start) {
+    var open = codeFence.exec(lines[start]), buf = [], i = start;
+    if (open) {
+      i++;
+      while (i < lines.length) {
+        var line = lines[i++], end = codeFence.exec(line);
+        if (end && end[2][0] === open[2][0] && end[2].length >= open[2].length && !end[3].trim()) break;
+        var n = 0;
+        while (n < open[1].length && line[n] === ' ') n++;
+        buf.push(line.slice(n));
+      }
+    } else {
+      if (!startsIndentedCode(lines[start])) return null;
+      var last = start;
+      for (; i < lines.length; i++) {
+        if (lines[i].trim()) {
+          if (!codeIndent.test(lines[i]) || (i > last + 1 && !startsIndentedCode(lines[i]))) break;
+          last = i;
+        }
+      }
+      i = last + 1;
+      buf = lines.slice(start, i).map(function (s) { return s.replace(codeIndent, ''); });
+    }
+    return { end:i, block:{type:'code', lang:open ? open[3].trim().slice(0,24) : '', text:buf.join('\n')} };
+  }
+
+  function fencedCode(text, lang) {
+    var size = 3;
+    var runs = text.match(/`{3,}/g) || [];
+    runs.forEach(function (run) { size = Math.max(size, run.length + 1); });
+    var fence = '`'.repeat(size);
+    return fence + (lang || '') + '\n' + text + '\n' + fence;
+  }
+
   function parseMarkdown(src) {
-    var lines = String(src || '').replace(/\r\n?/g, '\n').split('\n'), b = [], i = 0;
+    var lines = String(src || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split('\n'), b = [], i = 0;
     while (i < lines.length) {
       var line = lines[i];
       if (!line.trim()) { i++; continue; }
 
-      // 代码块（支持语言标签，如 ```js 或 ```微缩景观）
-      var cm = line.match(/^\s*```(.*)$/);
-      if (cm) {
-        var lang = (cm[1] || '').trim().slice(0, 24);
-        var buf = [];
-        i++;
-        while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) { buf.push(lines[i]); i++; }
-        if (i < lines.length) i++;
-        b.push({ type: 'code', lang: lang, text: buf.join('\n') });
+      var code = readCodeBlock(lines, i);
+      if (code) {
+        b.push(code.block);
+        i = code.end;
         continue;
       }
 
@@ -450,7 +492,8 @@
       i++;
       while (
         i < lines.length && lines[i].trim() &&
-        !/^#{1,6}\s|^\s*>|^\s*(?:[-*+]|\d+\.)\s+|^\s*```|^\s*([-*_])\1{2,}\s*$|^\s*!\[[^\]]*\]\([^)]+\)\s*$/.test(lines[i]) &&
+        !codeFence.test(lines[i]) &&
+        !/^#{1,6}\s|^\s*>|^\s*(?:[-*+]|\d+\.)\s+|^\s*([-*_])\1{2,}\s*$|^\s*!\[[^\]]*\]\([^)]+\)\s*$/.test(lines[i]) &&
         !(lines[i].indexOf('|') >= 0 && i + 1 < lines.length && isTableSep(lines[i + 1]))
       ) {
         pa.push(lines[i]);
@@ -1162,7 +1205,9 @@
     if (refs && refs.length) {
       parts.push('参考链接：\n' + refs.map(function (r, idx) { return '[' + (idx + 1) + '] ' + (r.label ? (r.label + '：') : '') + r.url; }).join('\n'));
     }
-    var out = parts.join(sep).replace(/\n{3,}/g, '\n\n').trim();
+    var out = parts.join(sep);
+    // 纯文本也会用作平台回读对照，不能在整篇上截掉代码首行缩进和连续空行。
+    if (!blocks.some(function (b) { return b.type === 'code'; })) out = out.replace(/\n{3,}/g, '\n\n').trim();
     if (summary && (p.key === 'toutiao' || p.key === 'baijiahao')) {
       out = '【摘要】' + summary + '\n\n' + out;
     }
@@ -1188,7 +1233,7 @@
           parts.push(b.items.map(function (it, i) { return (b.ordered ? (i + 1) + '. ' : '- ') + it; }).join('\n'));
           break;
         case 'code':
-          parts.push('```' + (b.lang || '') + '\n' + b.text + '\n```');
+          parts.push(fencedCode(b.text, b.lang));
           break;
         case 'table': {
           var sep = b.headers.map(function (_, idx) {
@@ -1254,7 +1299,7 @@
     var unchanged = { title: known || fallback, raw: original };
     var lines = original.split('\n'), i = 0;
     while (i < lines.length && (!lines[i].trim() || /^\s*!\[[^\]]*\]\(\S+\)\s*$/.test(lines[i]))) i++;
-    if (i === lines.length) return unchanged;
+    if (i === lines.length || startsIndentedCode(lines[i])) return unchanged;
     var line = lines[i].trim();
     var heading = /^(#{1,6})[ \t　]+(.+)$/.exec(line);
     if (!heading && /^(?:#{1,6}|>|[-+*]\s|\d+[.)、]\s|~~~|[|]|https?:\/\/)/i.test(line)) return unchanged;
@@ -1266,7 +1311,7 @@
     function normalize(t) { return t.normalize('NFKC').replace(/[\s\u200b-\u200d\ufeff]/g, ''); }
     var same = (known || fallback) && normalize(text) === normalize(known || fallback);
     var explicit = (heading && heading[1] === '#') || label || setext;
-    var standalone = opt.plain && !heading && text.length >= 4 && text.length <= 70 &&
+    var standalone = opt.plain && !heading && !codeIndent.test(lines[i]) && text.length >= 4 && text.length <= 70 &&
       !/[。；;，,：:…\.]$/.test(text) && !/^(?:第[一二三四五六七八九十百零\d]+[章节部分篇回]|[一二三四五六七八九十\d]+[、.．]|引言|前言|目录|摘要|导语)/.test(text) &&
       !(lines[i + 1] || '').trim() && lines.slice(i + 2).some(function (s) { return s.trim().length > text.length; });
     if (!opt.force && !heading && !explicit && !lines.slice(i+1).some(function (s) { return s.trim(); })) return unchanged;
@@ -1378,22 +1423,22 @@
   }
 
   function autoFormatMarkdown(md) {
-    var lines = String(md || '').replace(/\r\n?/g, '\n').split('\n');
-    var out = [], inCode = false;
+    var lines = String(md || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split('\n');
+    var out = [], blank = false;
     for (var i = 0; i < lines.length; i++) {
       var line = lines[i];
-      if (/^\s*```/.test(line)) {
-        inCode = !inCode;
-        out.push(line.replace(/[ \t]+$/g, ''));
-        continue;
+      if (!line.trim()) { blank = true; continue; }
+      if (blank && out.length) out.push('');
+      blank = false;
+      var code = readCodeBlock(lines, i);
+      if (code) {
+        out.push(lines.slice(i, code.end).join('\n'));
+        i = code.end - 1;
+      } else {
+        out.push(formatInlineLine(line));
       }
-      if (inCode) {
-        out.push(line);
-        continue;
-      }
-      out.push(formatInlineLine(line));
     }
-    return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+    return out.join('\n');
   }
 
   /* ================= HTML -> Markdown 转换 ================= */
@@ -1542,7 +1587,7 @@
       var lang = htmlAttr(node, 'data-gl-lang') || htmlAttr(code, 'data-lang') || (lm && lm[1]) || '';
       var raw = htmlText(code).replace(/\r\n?/g, '\n').replace(/^\n|\n$/g, '');
       // 保护代码里的连续空行与行尾空格，等普通段落完成规整再还原。
-      ctx.code.push('```' + mdLine(lang).replace(/`/g, '') + '\n' + raw + '\n```');
+      ctx.code.push(fencedCode(raw, mdLine(lang).replace(/`/g, '')));
       return mdBlock('\u0000' + (ctx.code.length - 1) + '\u0000');
     }
     if (tag === 'code') {
@@ -1685,6 +1730,7 @@
     resolveThemeKey: resolveThemeKey,
     getTheme: getTheme,
     parseMarkdown: parseMarkdown,
+    fencedCode: fencedCode,
     inlineHtml: inlineHtml,
     inlinePlain: inlinePlain,
     cleanBlocks: cleanBlocks,

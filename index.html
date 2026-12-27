@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>稿流 · 自媒体工作台</title>
-<script src="/formatter.js?v=20261219"></script>
+<script src="/formatter.js?v=20261227"></script>
 <style>
   :root{
     --bg:#f3f6f4;
@@ -1057,6 +1057,10 @@
   .ledger-note{max-width:275px;font-size:12px;line-height:1.7}
   .ledger-note details{max-height:175px;overflow:auto}
   .ledger-tools{display:flex;justify-content:space-between;align-items:center;gap:10px;margin:18px 0;flex-wrap:wrap}
+  .ledger-search{display:flex;gap:9px;align-items:center;flex-wrap:wrap}
+  .ledger-search input{flex:1 1 185px;min-width:0;max-width:360px}
+  .ledger-search select{width:auto;max-width:165px}
+  .ledger-search small{color:var(--mute)}
   .ledger-tools .row{flex-wrap:wrap}
   .ledger-tools .ledger-filters{margin:0}
   .receipt .btn,.ledger-actions .btn{min-height:29px}
@@ -1174,7 +1178,7 @@
         <span class="ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1Z"/></svg></span>
         账号与设置
       </div>
-      <div class="ver"><span>v2.5.9 · NAS 工作台</span></div>
+      <div class="ver"><span>v2.6.0 · NAS 工作台</span></div>
     </div>
   </aside>
   <div class="main">
@@ -1387,6 +1391,7 @@ var AI_PROVIDERS=[], AI_MODES=[], wbAiUndo=null, wbAiTitles=[], wbShortCands=[],
 var styleModalTab='url', styleExtracting=false, styleDraft=null, styleDetectedColors=[], styleEditKey='', stylePreviewMode='sample';
 var accounts={},rules={},conn={},view='home',pickTimer=null,selfTest=null;
 var homeFilter='all', settingQuery='', docQuery='', wbKindFilter='all', previewMobile=false, previewEditMode=false, previewSyncTimer=null, previewDirty=false, tplEditPlat='wechat';
+var ledgerQuery='',ledgerPlatform='';
 var homeShowOthers=true, dispatchFilter='all', dataPlatFilter='all';
 var uiTheme=(function(){try{return localStorage.getItem('gaoliu_ui_theme')||'light';}catch(e){return 'light';}})();
 function applyUiTheme(t){
@@ -1761,7 +1766,7 @@ async function readDocx(file){
         var cln=cn.localName||'';
         if(cln==='t')seg+=cn.textContent||'';
         else if(cln==='br'||cln==='cr')seg+='\n';
-        else if(cln==='tab')seg+='  ';
+        else if(cln==='tab')seg+='\t';
       }
       if(!seg)continue;
       plain+=seg;
@@ -1843,7 +1848,8 @@ async function readDocx(file){
     md=md.replace(/\*\*\s*\*\*/g,'');
     var allBold=totalChars>0&&(boldChars/totalChars)>=0.88;
     var allMono=totalChars>0&&(monoChars/totalChars)>=0.72;
-    return {plain:plain.trim(),md:md.trim(),allBold:allBold,allMono:allMono,pShaded:pShaded,maxSz:maxSz,hasAccentColor:hasAccentColor};
+    // 正文和题名沿用原有的空白处理，代码必须保留 w:tab、段首缩进和软换行。
+    return {codeText:plain,plain:plain.replace(/\t/g,'  ').trim(),md:md.replace(/\t/g,'  ').trim(),allBold:allBold,allMono:allMono,pShaded:pShaded,maxSz:maxSz,hasAccentColor:hasAccentColor};
   }
   function paraText(pNode){return paraMeta(pNode).plain;}
 
@@ -1880,22 +1886,27 @@ async function readDocx(file){
   var dom=new DOMParser().parseFromString(dec.decode(docBytes),'application/xml');
   if(dom.getElementsByTagName('parsererror').length)throw new Error('docx 正文 XML 损坏，无法解析');
   var body=dom.getElementsByTagNameNS('*','body')[0]||dom.documentElement;
-  var lines=[], codeBuf=[], listCounters={};
+  var lines=[], codeBuf=[], codeGaps=[], listCounters={};
   function flushCodeBuf(){
     if(!codeBuf.length)return;
-    lines.push('```bash');
-    lines.push(codeBuf.join('\n'));
-    lines.push('```');
+    var text=codeBuf.join('\n');
+    lines.push(FMT.fencedCode(text,cliCommand.test(text)?'bash':''));
     lines.push('');
     codeBuf=[];
+    codeGaps=[];
+  }
+  var cliCommand=/^[ \t]*(?:(?:ulimit|strata|export|sudo|docker|python3?|pip|npm|node|git|curl|wget|cd|ls|chmod|cat|echo)\s+|\.\/[a-zA-Z0-9._-]+)/im;
+  function indentedWordCode(info){
+    return !info.numbered&&/^(?: {4}| {0,3}\t)/.test(info.codeText)&&
+      /^(?:#|\/\/|\/\*|[a-z_$][\w$.]*\(|(?:def|class|if|for|while|return|const|let|var|function)\s|[a-z_$][\w$.]*\s*=|[{};]$)/i.test(info.plain);
   }
   function looksLikeCliCode(s, info, style){
     if(/code|verbatim|source|preformat|代码/i.test(style||''))return true;
-    if(info.allMono&&s.length>=3)return true;
+    if(indentedWordCode(info))return true;
+    if(info.allMono&&(s.length>=3||codeBuf.length))return true;
     if(info.pShaded&&s.length>=6&&(s.indexOf('\n')>=0||/^(?:#\s|\.?\/|[a-z0-9_-]+\s+--)/i.test(s)))return true;
     var first=s.split('\n')[0].trim();
-    if(/^(?:ulimit|strata|export|sudo|docker|python3?|pip|npm|node|git|curl|wget|cd|ls|chmod|cat|echo)\s+/i.test(first))return true;
-    if(/^\.\/[a-zA-Z0-9._-]+/.test(first))return true;
+    if(cliCommand.test(first))return true;
     if(/^--?[a-zA-Z0-9_-]+(?:\s|=|$)/.test(first))return true;
     if(/\\\s*$/.test(first)&&/--[a-z0-9-]+/i.test(s))return true;
     if(/^#\s+/.test(first)&&(s.indexOf('\n')>=0||/--[a-z0-9-]+|ulimit|\/etc\/|limits\.conf|strata|llama/i.test(s)))return true;
@@ -1986,7 +1997,7 @@ async function readDocx(file){
     if(/^(?:第[一二三四五六七八九十百千万零〇\d]+(?:章|节|部分|篇)|[一二三四五六七八九十百]+[、.．]|\d{1,3}(?:[、)）]|[.．](?!\d)|[.．]\d+\s+|\s+)|[（(][一二三四五六七八九十\d]+[）)]|chapter\s+\d+|[·•●○◦▪▫-]\s+)/i.test(s))return '';
     if(/^(?:前言|引言|摘要|概述|目录|序言|序章|导言|导语|背景|简介|介绍|开篇|准备工作|写在前面|写在最后|正文|结语|总结|附录|参考资料|参考文献)[：:]?$/.test(s))return '';
     if(typeof first.role==='number'&&first.role>1)return '';
-    if(/code|verbatim|preformat|代码/i.test(first.style)||first.allMono)return '';
+    if(/code|verbatim|preformat|代码/i.test(first.style)||first.allMono||(!first.role&&indentedWordCode(first)))return '';
     var key=titleKey(s);
     if(key===titleKey(metadata)||key===titleKey(String(file.name||'').replace(/\.docx$/i,'')))return 'match';
     var peers=rest.some(function(p){return p.role===1;});
@@ -2003,14 +2014,19 @@ async function readDocx(file){
     var rids=collectRids(node);
     var tboxes=collectTextBoxes(node);
     // 提取标题时只跳过文字，同段图片和文本框仍按原顺序处理。
+    if(!s&&codeBuf.length&&!rids.length&&!tboxes.length)codeGaps.push(info.codeText);
     if(s&&node!==titleNode){
       var isCodeLine=!info.role&&looksLikeCliCode(s,info,info.style);
       // 如果前面已经在收集代码块，且当前行是接续命令或注释（含 # 注释、参数行、单行命令），合并进同一代码块
-      if(!isCodeLine&&codeBuf.length&&(/^#\s/.test(s)||/^--?[\w-]+/.test(s)||/\\\s*$/.test(s))){
+      if(!isCodeLine&&!info.role&&codeBuf.length&&(/^#\s/.test(s)||/^--?[\w-]+/.test(s)||/\\\s*$/.test(s)||
+          (/^(?: {4}| {0,3}\t)/.test(info.codeText)&&/[{}=;:]$/.test(s)))){
         isCodeLine=true;
       }
       if(isCodeLine){
-        codeBuf.push(s);
+        // 只合并两行代码之间的空段，末尾用于分隔正文的空段留在围栏外。
+        for(var gap of codeGaps)codeBuf.push(gap);
+        codeGaps=[];
+        codeBuf.push(info.codeText);
       }else{
         flushCodeBuf();
         var hm=typeof info.role==='number'?info.role:0;
@@ -2168,7 +2184,7 @@ async function readDocx(file){
   return {
     title: articleTitle,
     titleSource: titleSource,
-    markdown: lines.join('\n').replace(/\n{3,}/g,'\n\n').trim(),
+    markdown: lines.join('\n').trim(),
     images: extractedImages,
     totalImages: imgCounter,
     failedImages: failedImages
@@ -2574,7 +2590,7 @@ function draftHint(keys,code,cover){
 function updateDraftHint(){
   var el=$('wbDraftHint');
   if(!el||!wbDraft)return;
-  el.textContent=draftHint(selectedOrderedKeys(wbSelected),/^\s*[\x60~]{3}/m.test(wbDraft.raw||''),wbDraft.coverFile);
+  el.textContent=draftHint(selectedOrderedKeys(wbSelected),/^(?:[ \t]*[\x60~]{3}|(?: {4}|\t)\s*\S)/m.test(wbDraft.raw||''),wbDraft.coverFile);
   el.hidden=!el.textContent;
 }
 // 七个常用文章渠道默认先存草稿。是否允许发布仍由独立的开关和二次确认决定。
@@ -2977,8 +2993,14 @@ function render(){
   document.querySelectorAll('.nav-item').forEach(function(n){n.classList.toggle('active',n.dataset.view===view);});
   $('contentOuter').classList.toggle('wb-mode',view==='workbench');
   var c=$('content'),f={workbench:viewWorkbench,home:viewHome,docs:viewDocs,dispatch:viewDispatch,data:viewData,schedule:viewSchedule,topics:viewTopics,materials:viewMaterials,settings:viewSettings}[view];
+  var restoreQuery=view==='dispatch'&&document.activeElement.id==='ledgerQuery'?document.activeElement.selectionStart:null;
   c.innerHTML=f?f():'<div class="panel">未知视图</div>';
   if(view==='workbench')bindWorkbenchInputs();
+  if(view==='dispatch'){
+    $('ledgerQuery').oninput=$('ledgerPlatform').onchange=filterLedger;
+    filterLedger();
+    if(restoreQuery!=null){$('ledgerQuery').focus();$('ledgerQuery').setSelectionRange(restoreQuery,restoreQuery);}
+  }
   if(view==='docs'){
     var dq=$('docSearch');
     if(dq){
@@ -3289,7 +3311,19 @@ function draftAction(note){
   var review=draftReview(note);
   return review?'去核对'+review+' ↗':'去手动发布 ↗';
 }
+function filterLedger(){
+  ledgerQuery=$('ledgerQuery').value;
+  ledgerPlatform=$('ledgerPlatform').value;
+  var q=ledgerQuery.trim().toLowerCase(),n=0;
+  document.querySelectorAll('.ledger tbody tr').forEach(function(row){
+    var visible=(!ledgerPlatform||row.dataset.platform===ledgerPlatform)&&(!q||row.querySelector('.ledger-title b').textContent.toLowerCase().includes(q));
+    row.classList.toggle('hidden',!visible);
+    if(visible)n++;
+  });
+  $('ledgerCount').textContent=n?'共 '+n+' 条':'没有匹配的记录';
+}
 function statusPill(t){
+  if(t.status==='draft_saved'&&t.manualDraftAt)return '<span class="pill ok">手动确认已存稿</span>';
   if(t.status==='draft_saved'&&draftReview(t.note))return '<span class="pill warn">已存草稿 · '+draftReview(t.note)+'待核对</span>';
   if(t.status==='draft_saved')return '<span class="pill ok">已存草稿 · 待我发布</span>';
   if(t.status==='draft_unknown')return '<span class="pill warn">草稿待核对</span>';
@@ -3316,17 +3350,24 @@ function viewDispatch(){
     var note=t.note||'暂无回执',title=t.title||t.docTitle||'未命名稿件';
     function action(k,label,primary){return '<button class="btn sm '+(primary?'primary':'')+'" data-act="task-'+k+'" data-id="'+id+'">'+label+'</button>';}
     var detail=note.length>72?'<details><summary>'+esc(note.slice(0,44))+'… 展开</summary>'+esc(note)+'</details>':esc(note);
-    return '<tr><td style="max-width:240px"><div class="ledger-title"><b>'+esc(title)+'</b><small>'+fmt(t.createdAt)+'</small></div></td>'+
+    if(t.manualDraftAt)detail='手动核对于 '+fmt(t.manualDraftAt)+'<br>原回执 · '+detail;
+    return '<tr data-platform="'+esc(t.platform)+'"><td style="max-width:240px"><div class="ledger-title"><b>'+esc(title)+'</b><small>'+fmt(t.createdAt)+'</small></div></td>'+
       '<td><span class="row" style="gap:6px;flex-wrap:nowrap"><span class="mini-picon" style="background:'+p.color+'">'+esc(p.icon)+'</span>'+esc(p.name)+'</span></td>'+
       '<td>'+statusPill(t)+'</td><td><div class="ledger-note">'+detail+'</div></td><td><div class="row ledger-actions">'+
       (t.delivery==='draft'&&t.status==='pending'?'':action('open',saved?draftAction(note):unknown?'去核对 ↗':'打开页面',saved||unknown))+
+      (unknown&&t.delivery==='draft'?action('verify','确认已存稿'):saved&&t.manualDraftAt?action('verify','撤销核对'):'')+
       (t.status==='published'?'':action('done',t.status==='done'?'撤销标记':'标记已发'))+
       action('copy','复制')+(t.status==='pending'||t.status==='filled'?action('retry',t.delivery==='draft'?'重试存草稿':'重新填入'):'')+
       '</div></td></tr>';
   }).join('');
-  return '<div class="panel ledger"><h2>分发台账</h2><p class="sub">平台确认存稿后，请打开原标签核对内容，在平台内扫码或手动发布，再回来标记已发。保存结果不明时，请先到平台草稿箱核对。</p>'+
+  var platforms=Array.from(new Set(state.tasks.map(function(t){return t.platform;}))).map(function(k){
+    return '<option value="'+esc(k)+'" '+(ledgerPlatform===k?'selected':'')+'>'+esc(pBy(k).name)+'</option>';
+  }).join('');
+  return '<div class="panel ledger"><h2>分发台账</h2><p class="sub">请在平台草稿箱核对内容，再扫码或手动发布。确认已存稿和标记已发都只更新台账。</p>'+
+    '<div class="ledger-search"><input class="inp" type="search" id="ledgerQuery" aria-label="搜索稿件标题" placeholder="搜索稿件标题" value="'+esc(ledgerQuery)+'">'+
+    '<select class="inp" id="ledgerPlatform" aria-label="筛选平台"><option value="">全部平台</option>'+platforms+'</select><small id="ledgerCount" aria-live="polite"></small></div>'+
     '<div class="ledger-tools"><div class="ledger-filters">'+filters+'</div><div class="row">'+
-      '<button class="btn sm" data-act="task-fillall" title="跳过平台草稿任务">重试待填稿</button><button class="btn sm" data-act="task-csv">导出 CSV</button><button class="btn sm" data-act="task-clear">清空台账</button></div></div>'+
+      '<button class="btn sm" data-act="task-fillall" title="仅补填空白编辑页，跳过平台草稿任务及封面">重试待填稿</button><button class="btn sm" data-act="task-csv">导出 CSV</button><button class="btn sm" data-act="task-clear">清空台账</button></div></div>'+
     (rows?'<div class="table-wrap"><table><thead><tr><th>稿件与时间</th><th>平台</th><th>状态</th><th>结果说明</th><th>操作</th></tr></thead><tbody>'+rows+'</tbody></table></div>':'<div class="empty">暂无对应的分发记录。</div>')+'</div>';
 }
 
@@ -3516,7 +3557,7 @@ function viewSettings(){
     '<div class="row" style="margin-top:16px;flex-wrap:wrap"><button class="btn primary" data-act="save-set">保存设置</button><button class="btn" data-act="export">导出备份</button><button class="btn" data-act="import">导入备份</button>'+
     '<input type="file" id="fImport" accept=".json" class="hidden">'+
     '<label class="row" style="font-size:11.5px;color:var(--sub)"><input type="checkbox" id="setAutoOpenOnPush" '+(state.settings.autoOpenOnPush!==false?'checked':'')+' style="accent-color:var(--primary)"> 推送时自动打开未开启的平台页</label>'+
-    '<label class="row" style="font-size:11.5px;color:var(--sub)"><input type="checkbox" id="setAutoFill" '+(state.settings.autoFill?'checked':'')+' style="accent-color:var(--primary)"> 打开创作页后，自动补填近两小时内该平台最新的待填稿，失败项需手动重试</label>'+
+    '<label class="row" style="font-size:11.5px;color:var(--sub)"><input type="checkbox" id="setAutoFill" '+(state.settings.autoFill?'checked':'')+' style="accent-color:var(--primary)"> 只在空白创作页自动补填近两小时最新的待填稿。封面需手动核对，失败项请手动重试</label>'+
     '<label class="row" style="font-size:11.5px;color:var(--sub)"><input type="checkbox" id="setRestoreTabs" '+(state.settings.restoreTabs!==false?'checked':'')+' style="accent-color:var(--primary)"> 启动时自动恢复上次打开过的平台创作页</label></div>'+
     '</div>';
 }
@@ -3651,9 +3692,10 @@ document.addEventListener('change',async function(e){
       try{
         var s=JSON.parse(rd2.result);
         if(!s||!Array.isArray(s.docs))throw new Error('格式不对');
-        if(!confirm('导入会覆盖当前数据（含分发台账与设置），继续？'))return;
+        var importTasksRevision=tasksRevision;
+        if(!confirm('导入会覆盖备份内已有的数据（含分发台账与设置），继续？'))return;
         if(!await saveQueue)return;
-        s.revision=revision;
+        s.revision=revision;s.tasksRevision=importTasksRevision;
         var resp=await post('/api/backup/import',s);
         if(!(resp&&resp.ok))throw new Error((resp&&resp.error)||'服务端写入失败');
         acceptSnapshot(resp);
@@ -3690,7 +3732,7 @@ document.addEventListener('click',async function(e){
     }
     else if(a==='channel-pick'){wbSelected[k]=!wbSelected[k];paintWorkbenchSites();}
     else if(a==='all-draft'){await setDelivery(selectedOrderedKeys(wbSelected),'draft');}
-    else if(a==='draft-inbox'){dispatchFilter='drafts';view='dispatch';render();}
+    else if(a==='draft-inbox'){ledgerQuery=ledgerPlatform='';dispatchFilter='drafts';view='dispatch';render();}
     else if(a==='wb-select-logged'){
       var rks=realAccounts();
       if(!rks.length){toast('暂未检测到已登录平台，请先点「刷新状态」或扫码登录');return;}
@@ -3997,7 +4039,7 @@ document.addEventListener('click',async function(e){
     else if(a==='clip-close'){$('clipModal').classList.add('hidden');}
     else if(a==='pushres-close'){pushModalDismissed=true;$('pushResultModal').classList.add('hidden');}
     else if(a==='pushres-reopen'){if(lastPushJob)renderPushProgressModal(lastPushJob,true);}
-    else if(a==='pushres-dispatch'){closeModal();dispatchFilter='all';pushModalDismissed=true;$('pushResultModal').classList.add('hidden');view='dispatch';render();}
+    else if(a==='pushres-dispatch'){closeModal();ledgerQuery=ledgerPlatform='';dispatchFilter='all';pushModalDismissed=true;$('pushResultModal').classList.add('hidden');view='dispatch';render();}
     else if(a==='wb-check-accounts'){
       toast('正在检测浏览端各平台账号状态…');
       var chk=await post('/api/accounts/check',{});
@@ -4057,9 +4099,10 @@ document.addEventListener('click',async function(e){
       else toast('备份失败：'+((bn&&bn.error)||'未知错误'));
     }
     else if(a==='backup-restore'){
+      var restoreTasksRevision=tasksRevision;
       if(!confirm('确定恢复备份「'+k+'」？恢复前会自动将当前数据另存一份恢复前快照。'))return;
       if(!await saveQueue)return;
-      var br=await post('/api/backups/restore',{name:k,revision:revision});
+      var br=await post('/api/backups/restore',{name:k,revision:revision,tasksRevision:restoreTasksRevision});
       if(br&&br.ok){
         acceptSnapshot(br);
         backupsList=br.backups||[];
@@ -4251,7 +4294,7 @@ document.addEventListener('click',async function(e){
       if(to){
         if(to.delivery==='draft'){
           var focused=await post('/api/task-focus',{id:id});
-          var help=focused.draftList?'已打开知乎文章草稿箱，请按标题核对正文、配图和封面，核对前请勿重复推送。':focused.ok?'已切回原标签，请核对标题和正文，在平台内手动发布。':'未能切回原标签。请在对应平台的草稿箱按标题查找，核对前请勿重复推送。';
+          var help=focused.draftList?'已打开'+pBy(to.platform).name+(focused.management?'作品管理，请选择「草稿」':'草稿箱')+'，请按标题核对正文、配图和封面，核对前请勿重复推送。':focused.ok?'已切回原标签，请核对标题和正文，在平台内手动发布。':(focused.error||'未能切回原标签')+'。请在对应平台的草稿箱按标题查找，核对前请勿重复推送。';
           var hint=help+' 稿件「'+(to.title||to.docTitle||'未命名稿件')+'」';
           if(conn.vncPort&&!conn.busy)openVncModal(pBy(to.platform).name+(focused.ok?' · 手动核对':' · 需自行查找'),hint);
           else toast(focused.ok?hint:focused.error||hint);
@@ -4262,11 +4305,17 @@ document.addEventListener('click',async function(e){
         else toast(oo.ok?'已切换到该平台页面':'打开失败：'+(oo.error||''));
       }
     }
+    else if(a==='task-verify'){
+      var checkTask=state.tasks.find(function(x){return x.id===id;});if(!checkTask)return;
+      var undoVerify=!!checkTask.manualDraftAt;
+      if(!undoVerify&&!confirm('已在'+pBy(checkTask.platform).name+'草稿箱重新打开「'+(checkTask.title||checkTask.docTitle||'未命名稿件')+'」并核对正文和图片？仅修改台账，不操作平台。'))return;
+      await updateLedger('/api/task-status',{id:id,status:undoVerify?'unverify':'verified'});
+    }
     else if(a==='task-done'){
       var tn=state.tasks.filter(function(x){return x.id===id;})[0];if(!tn)return;
       var ns=tn.status==='done'?'undo':'done';
       if(tn.delivery==='draft'&&ns==='done'&&!confirm('已在'+pBy(tn.platform).name+'手动发布「'+(tn.title||tn.docTitle||'未命名稿件')+'」？此操作只更新台账。'))return;
-      var rs=await post('/api/task-status',{id:id,status:ns});if(rs.ok)state.tasks=rs.tasks;else toast(rs.error);render();
+      await updateLedger('/api/task-status',{id:id,status:ns});
     }
     else if(a==='task-retry'){
       if(isPushing){toast('正在推送中，请稍候…');return;}
@@ -4275,9 +4324,8 @@ document.addEventListener('click',async function(e){
       isPushing=true;
       toast('正在重新写入 '+pBy(tr.platform).name+'，请稍候…');
       try{
-        var rr2=await post('/api/tasks',{retryId:tr.id});
-        if(!rr2.ok){toast(rr2.error);return;}
-        if(rr2.ok&&Array.isArray(rr2.tasks))state.tasks=rr2.tasks;
+        var rr2=await updateLedger('/api/tasks',{retryId:tr.id});
+        if(!rr2.ok)return;
         var one=rr2.results&&rr2.results[id];
         if(tr.delivery==='draft')toast((rr2.tasks.find(function(x){return x.id===id;})||{}).status==='draft_saved'?'已存草稿，请手动发布':'未确认存稿，请核对台账');
         else toast(one&&one.ok?'已重新填入编辑器：'+(one.detail||''):'还没填入：'+((one&&one.reason)||'页面未打开'));
@@ -4285,16 +4333,14 @@ document.addEventListener('click',async function(e){
       }finally{isPushing=false;}
     }
     else if(a==='task-fillall'){
-      if(!confirm('仅重试各平台最新且仍待填的任务，可能替换平台当前内容。确认继续？'))return;
-      var fa=await post('/api/fill-pending',{});
-      if(fa.ok){state.tasks=fa.tasks;render();toast('本次已填入 '+fa.filled+' / '+fa.attempted+' 个平台，旧稿请单独核对');}
-      else toast(fa.error);
+      if(!confirm('对全部平台生效。仅在空白编辑页补填各平台最新的待填稿，跳过草稿任务，不替换已有封面。继续吗？'))return;
+      var fa=await updateLedger('/api/fill-pending',{});
+      if(fa.ok)toast('本次已填入 '+fa.filled+' / '+fa.attempted+' 个平台，请核对封面和台账');
     }
     else if(a==='task-clear'){
-      if(!confirm('确定清空分发台账？清空前将自动备份。'))return;
-      var cleared=await post('/api/tasks/clear',{tasksRevision:tasksRevision});
-      if(!cleared.ok){toast(cleared.error);return;}
-      state.tasks=[];taskSig='';render();toast('台账已清空');
+      if(!confirm('确定清空全部 '+state.tasks.length+' 条分发记录（含筛选外的记录）？清空前将自动备份。'))return;
+      var cleared=await updateLedger('/api/tasks/clear',{});
+      if(cleared.ok)toast('台账已清空');
     }
     else if(a==='task-csv'){
       var lines=['稿件,平台,状态,创建时间,结果说明,推送方式'];
@@ -4529,7 +4575,7 @@ function paintStyleLivePreview(){
   var hasDraft=!!(wbDraft.raw&&wbDraft.raw.trim().length>60);
   var useDraft=(stylePreviewMode==='draft'&&hasDraft);
   var sampleMd=useDraft
-    ?FMT.splitArticleTitle(wbDraft.raw,{title:wbDraft.title}).raw.trim().slice(0,3200)
+    ?FMT.splitArticleTitle(wbDraft.raw,{title:wbDraft.title}).raw.slice(0,3200)
     :'## 章节标题与正文\n\n这段示例用来对比**重点文字**、字号、行距和段落间距。\n\n### 列表与引用\n\n1. 检查编号是否清晰\n2. 检查引文与正文的区分\n\n> 预览可用于调整风格。平台编辑器可能重新设置颜色、字体和间距。\n\n```示例\n这里展示代码与换行。\n```\n\n---\n\n## 下一节\n\n保存后，可在逐平台微调中对照各站点的排版。';
   var blocks=FMT.parseMarkdown(sampleMd);
   var warnNoBold=(useDraft&&!/\*\*[^*\n]+\*\*/.test(sampleMd))
@@ -4832,15 +4878,38 @@ async function makeTaskAsync(k){
     status:'pending',createdAt:Date.now(),note:''
   };
 }
+async function updateLedger(url,data){
+  var result=await (data.retryId?submitTasks(url,data):post(url,Object.assign({tasksRevision:tasksRevision},data)));
+  if(result.ok&&Array.isArray(result.tasks)){
+    state.tasks=result.tasks;tasksRevision=taskSig=result.tasksRevision;render();
+  }else{
+    await poll();
+    toast(result.error||'未收到更新回执，请核对台账');
+  }
+  return result;
+}
+async function submitTasks(url,data){
+  var request=Object.assign({tasksRevision:tasksRevision},data);
+  var result=await post(url,request);
+  // 只有服务端明确拒收并返回同稿编号时，才能让用户确认另存。网络错误严禁重投。
+  if(result.httpStatus!==409||!Array.isArray(result.duplicateDrafts)||!result.duplicateDrafts.length||
+      result.tasksRevision!==request.tasksRevision||tasksRevision!==request.tasksRevision)return result;
+  var copies=result.duplicateDrafts.map(function(id){return state.tasks.find(function(t){return t.id===id;});});
+  if(!copies.every(Boolean))return result;
+  var names=copies.map(function(t){return pBy(t.platform).name+'「'+t.title+'」'+(t.status==='draft_saved'?'已存稿':'尚待核对');});
+  if(!confirm(names.join('、')+'。请先检查平台草稿箱，确认仍要再存一份吗？'))return {ok:false,error:'已取消重复存稿'};
+  return post(url,Object.assign(request,{confirmedCopies:result.duplicateDrafts}));
+}
 async function pushTask(k,showDetail=true){
   if(unsaved&&!await saveQueue){toast('请先保存推送设置');return null;}
   if(isPushing){toast('正在推送中，请稍候…');return null;}
   isPushing=true;
   try{
     toast('正在写入 '+pBy(k).name+'（含配图处理），请稍候…');
-    var t=await makeTaskAsync(k),resp=await post('/api/tasks',{tasks:[t]});
-    if(!resp.ok){toast(resp.error+'，请先核对台账');return null;}
-    state.tasks=resp.tasks;
+    var t=await makeTaskAsync(k);
+    var resp=await submitTasks('/api/tasks',{tasks:[t]});
+    if(!resp.ok){await poll();toast(resp.error+'，请先核对台账');return null;}
+    state.tasks=resp.tasks;tasksRevision=resp.tasksRevision;
     var r=resp.results&&resp.results[t.id];
     var task=state.tasks.find(function(x){return x.id===t.id;})||t;
     lastPushJob=showDetail?{status:'done',done:1,total:1,items:[{platform:k,id:t.id,delivery:t.delivery,
@@ -4860,7 +4929,7 @@ function renderPushProgressModal(job,forceOpen){
   var hasDraft=items.some(function(it){return it.delivery==='draft';});
   $('pushResultTitle').textContent=running?'正在推送 · '+job.done+' / '+job.total:
     (job.status==='failed'?'推送中断':'推送结果')+' · '+(saved+filled)+' / '+job.total+' 个平台完成';
-  var banner=running?'关闭窗口后会继续处理，请勿在远程浏览器中切换或编辑稿件。':
+  var banner=job.status==='failed'?job.error:running?'关闭窗口后会继续处理，请勿在远程浏览器中切换或编辑稿件。':
     (hasDraft?[saved+' 个已存草稿',unknown?unknown+' 个待核对':'',filled?filled+' 个仅填入':''].filter(Boolean).join(' · ')+'。请在平台内核对并手动发布。':'仅填入编辑器，请核对后自行保存或发布。');
   var rows=items.map(function(it){
     var p=pBy(it.platform),o=it.outcome,inProgress=it.state==='running',queued=it.state==='queued';
@@ -4890,13 +4959,14 @@ async function pushKeys(keys, showDetail){
   try{
     var tasks=[];
     for(var i=0;i<list.length;i++)tasks.push(await makeTaskAsync(list[i]));
-    var started=await post('/api/tasks/start',{tasks:tasks});
+    var started=await submitTasks('/api/tasks/start',{tasks:tasks});
     if(!(started&&started.ok&&started.jobId)){
       // 请求可能已被服务端接收，网络中断时不能再次提交。
+      await poll();
       toast((started.error||'未收到推送回执')+'，请核对分发台账');
       return [];
     }
-    if(Array.isArray(started.tasks))state.tasks=started.tasks;
+    if(Array.isArray(started.tasks)){state.tasks=started.tasks;tasksRevision=started.tasksRevision;}
     var job=started.job;
     lastPushJob=job;paintConn();
     if(showDetail)renderPushProgressModal(job,true);
@@ -4912,11 +4982,10 @@ async function pushKeys(keys, showDetail){
       var bNow=$('btnWbPush');
       if(bNow){bNow.disabled=true;bNow.textContent='推送中 ('+job.done+'/'+job.total+')…';}
       if(showDetail)renderPushProgressModal(job,false);
-      if(job.status==='failed'){
-        pushModalDismissed=true;$('pushResultModal').classList.add('hidden');
-        toast(job.error);return [];
-      }
       if(Array.isArray(pg.tasks)){state.tasks=pg.tasks;tasksRevision=pg.tasksRevision;}
+      if(job.status==='failed'){
+        await poll();toast(job.error);return [];
+      }
     }
     var ids={};tasks.forEach(function(t){ids[t.id]=1;});
     var doneTasks=state.tasks.filter(function(t){return ids[t.id];});

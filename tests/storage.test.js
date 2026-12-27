@@ -99,9 +99,21 @@ test('导入前快照、恢复、重名备份与损坏备份保护', async t => 
   assert.equal(disk().docs[0].raw,'导入');
   const before=imported.backups.find(b=>b.kind==='pre_restore');
   assert.ok(before);
-  const restored=await api('backups/restore',{name:before.name,revision:imported.revision});
+  await api('backups/restore',{name:before.name,revision:imported.revision,tasksRevision:'stale'},409);
+  const restored=await api('backups/restore',{name:before.name,revision:imported.revision,tasksRevision:imported.tasksRevision});
   assert.equal(restored.store.docs[0].raw,'原稿');
   assert.equal(disk().docs[0].raw,'原稿');
+});
+
+test('导入旧台账需核对最新版本，近两小时的待办不会变成自动补填任务', async t => {
+  const {api,disk}=await setup(t);
+  const {revision,tasksRevision}=await api('store');
+  const tasks=[{id:'old',platform:'zhihu',status:'pending',delivery:'fill',createdAt:Date.now(),note:''}];
+  await api('backup/import',{docs:[],tasks,revision},409);
+  await api('backup/import',{docs:[],tasks,revision,tasksRevision:'stale'},409);
+  const imported=await api('backup/import',{docs:[],tasks,revision,tasksRevision});
+  assert.notEqual(imported.tasksRevision,tasksRevision);
+  assert.match(disk().tasks[0].note,/来自备份/);
 });
 
 test('媒体清理保留模板、历史快照、当前编辑及最近上传，只移除无引用旧图', async t => {

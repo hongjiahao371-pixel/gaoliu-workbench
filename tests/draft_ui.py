@@ -62,7 +62,12 @@ def run(url, data):
                 task.update(previousStatus=task['status'], status='done')
             elif body['status'] == 'undo':
                 task['status'] = task.pop('previousStatus')
-            return r.fulfill(json=dict(ok=True, tasks=tasks))
+            elif body['status'] == 'verified':
+                task.update(status='draft_saved', manualDraftAt=task['createdAt'])
+            elif body['status'] == 'unverify':
+                task.pop('manualDraftAt')
+                task['status'] = 'draft_unknown'
+            return r.fulfill(json=dict(ok=True, tasks=tasks, tasksRevision='mock'))
         if path.startswith(('/api/publish', '/api/open', '/api/tasks', '/api/fill')):
             errors.append('unexpected request ' + path)
             return r.abort()
@@ -174,7 +179,7 @@ def run(url, data):
         expect(ledger.locator('tbody tr')).to_have_count(0)
         filter_rows('待我发布', 1)
         expect(ledger.locator('tbody')).to_contain_text('微信公众号')
-        assert changes == [{'id': ids['wechat'], 'status': s} for s in ('done', 'undo')]
+        assert changes == [{'id': ids['wechat'], 'status': s, 'tasksRevision': 'mock'} for s in ('done', 'undo')]
         goto(page, 'workbench')
         expect(page.locator('#wbInbox')).to_contain_text('1 篇待我发布')
         expect(page.locator('#wbInbox')).to_contain_text('1 篇需核对保存结果')
@@ -184,6 +189,30 @@ def run(url, data):
             expect(ledger.locator('tbody')).to_contain_text(name)
         assert "已存草稿 · 排版待核对" in page.evaluate(
             "()=>statusPill({status:'draft_saved',note:'排版待核对，加粗保留 2/3'})")
+        ledger.locator('#ledgerQuery').fill('无此标题')
+        expect(ledger.locator('tbody tr:visible')).to_have_count(0)
+        ledger.locator('#ledgerQuery').fill('')
+        ledger.locator('#ledgerPlatform').select_option('toutiao')
+        expect(ledger.locator('tbody tr:visible')).to_have_count(1)
+        ledger.locator('[data-act="task-verify"]').click()
+        expect(ledger.locator('tbody tr:visible')).to_contain_text('手动确认已存稿')
+        expect(ledger.locator('tbody tr:visible')).to_contain_text('未收到保存回执')
+        ledger.locator('[data-act="task-verify"]').click()
+        expect(ledger.locator('tbody tr:visible')).to_contain_text('草稿待核对')
+        assert changes[-2:] == [dict(id=ids['toutiao'], status=s, tasksRevision='mock') for s in ('verified','unverify')]
+        calls = page.evaluate('''async () => {
+          const old=window.post, calls=[], id=state.tasks.find(t=>t.platform==='toutiao').id;
+          try {
+            window.post=async (_,data)=>{
+              calls.push(structuredClone(data));
+              return {ok:false,httpStatus:409,tasksRevision,duplicateDrafts:[id]};
+            };
+            await submitTasks('/api/tasks/start',{tasks:[{id:'new'}]});
+            return calls;
+          } finally {window.post=old;}
+        }''')
+        assert len(calls)==2 and 'confirmedCopies' not in calls[0]
+        assert '再存一份' in dialogs[-1] and calls[1]['confirmedCopies']==[ids['toutiao']]
         assert len(starts) == 1 and not errors, errors
         print('OK 台账筛选、原标签关闭提示、标记已发与撤销、草稿入口，未发布或重复推送')
         browser.close()

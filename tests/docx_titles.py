@@ -62,6 +62,34 @@ def run(page, tmp):
                  '```bash\ndocker compose up -d\n```', source='heading')
     assert body.startswith('## 安装环境')
 
+    # Word 的代码样式段落保留 Tab、段首缩进、软换行和代码内部空段。
+    d = Document()
+    d.add_heading('节拍示例', level=0)
+    style = d.styles.add_style('源代码', WD_STYLE_TYPE.PARAGRAPH)
+    code = ['# 这里是注释', 'def play():', '\tif True:\n\t\tprint("第一拍")  ', '', '', '    return 1']
+    for line in code:
+        d.add_paragraph(line,style=style)
+    d.add_paragraph('')
+    d.add_heading('结束',level=1)
+    d.add_paragraph('    这是普通正文。')
+    body = check(d,'节拍示例','```\n'+'\n'.join(code)+'\n```\n\n## 结束\n\n这是普通正文。',source='style')
+    assert page.evaluate('raw=>FMT.parseMarkdown(raw)[0].text',body)=='\n'.join(code)
+
+    d = Document()
+    d.core_properties.title = '# 这段注释不能被当成标题'
+    d.add_paragraph('    # 这段注释不能被当成标题')
+    d.add_paragraph('\tvalue = "ok"')
+    d.add_paragraph('    print(value)')
+    d.add_paragraph('    中文首段保持正文。')
+    body = check(d,'','```\n    # 这段注释不能被当成标题\n\tvalue = "ok"\n    print(value)\n```','中文首段保持正文。')
+    assert page.evaluate('raw=>FMT.splitArticleTitle(raw).title',body)==''
+
+    d = Document()
+    d.add_heading('围栏示例', level=0)
+    d.add_paragraph('```\n# 字面标题\n```',style=d.styles.add_style('Code', WD_STYLE_TYPE.PARAGRAPH))
+    body = check(d,'围栏示例','````\n```\n# 字面标题\n```\n````',source='style')
+    assert page.evaluate('raw=>FMT.parseMarkdown(raw)[0].text',body)=='```\n# 字面标题\n```'
+
     d = Document()
     d.add_heading('素材整理', level=1)
     d.add_heading('按月份', level=2)
@@ -234,6 +262,8 @@ if __name__=='__main__':
             return route.abort()
         page.route('**/*',offline)
         page.goto('http://localhost/')
+        page.add_script_tag(path=str(src/'formatter.js'))
+        page.evaluate('window.FMT = window.GLFormatter')
         page.add_script_tag(content=parser)
         run(page,tmp)
         browser.close()

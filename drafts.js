@@ -89,6 +89,11 @@ function draftInPage({ key, phase, id, hosts }) {
     for (const text of values) ctx.values.add(text);
     ctx.blocked = blocked;
     ctx.saving = saving;
+    if (ctx.controlWait && !ctx.clicked) {
+      if (blocked) ctx.controlWait.interrupted = true;
+      // 即便“保存中”在两次轮询之间消失，也不能再接管这次保存。
+      if (saving && key !== 'baijiahao') ctx.controlWait.autoSaving = true;
+    }
     if (error || blocked || saving) ctx.saved = false;
     if (error) ctx.failed = true;
     else if (success && !blocked && !saving && (ctx.touched || ctx.clicked)) ctx.saved = true;
@@ -99,8 +104,15 @@ function draftInPage({ key, phase, id, hosts }) {
     const ctx = { id, key, href:location.href, lastWrite:Date.now(), until:Date.now() + 180000, values:new Set(), clicked:false };
     readFeedback(ctx);
     if (ctx.blocked) return result('manual', '平台要求人工验证，请先在原页面处理');
-    const touch = () => { ctx.touched = true; ctx.saved = false; ctx.lastWrite = Date.now(); };
+    const interruptWait = () => {
+      if (ctx.controlWait && !ctx.clicked) ctx.controlWait.interrupted = true;
+    };
+    const touch = () => {
+      if (ctx.controlWait?.target) interruptWait();
+      ctx.touched = true; ctx.saved = false; ctx.lastWrite = Date.now();
+    };
     const onInput = event => {
+      if (event.isTrusted) interruptWait();
       if (!event.target.closest?.(editable)) return;
       // 旧的成功文案可能在本轮事件循环中刚写入，尚未交给 MutationObserver。
       readFeedback(ctx);
@@ -120,12 +132,14 @@ function draftInPage({ key, phase, id, hosts }) {
       observer.disconnect();
       clearTimeout(timer);
       document.removeEventListener('input', onInput, true);
+      document.removeEventListener('click', interruptWait, true);
       window.removeEventListener('pagehide', ctx.close);
       if (window[slot] === ctx) delete window[slot];
     };
     const timer = setTimeout(ctx.close, 180000);
     window[slot] = ctx;
     document.addEventListener('input', onInput, true);
+    document.addEventListener('click', interruptWait, true);
     window.addEventListener('pagehide', ctx.close);
     observer.observe(document.documentElement, { subtree:true, childList:true, characterData:true, attributes:true, attributeFilter:['class','hidden','style','aria-hidden'] });
     return { id, ...result('ready', '已开始核对平台草稿') };
@@ -133,7 +147,7 @@ function draftInPage({ key, phase, id, hosts }) {
 
   const ctx = previous;
   const reply = (state, reason) => result(state, reason, ctx.clicked);
-  if (Date.now() >= ctx.until || !['save','check'].includes(phase)) return reply('manual', '本次核对已过期，请手动核对草稿');
+  if (Date.now() >= ctx.until || !['save','probe','check'].includes(phase)) return reply('manual', '本次核对已过期，请手动核对草稿');
   readFeedback(ctx);
   if (ctx.blocked) return reply('manual', '平台要求扫码或人工验证，请在编辑页处理');
   if (ctx.failed) return reply('failed', '平台提示保存失败，请在编辑页检查并手动保存');
@@ -180,12 +194,28 @@ function draftInPage({ key, phase, id, hosts }) {
   // 百家号页脚的「已保存」只代表当前编辑缓存，必须显式存草稿才会进入作品管理。
   if (ctx.saved && (key !== 'baijiahao' || ctx.clicked))
     return reply('saved', ctx.clicked ? '平台已确认保存草稿，请手动发布' : '平台已确认自动保存，请手动发布');
+  const pending = ctx.controlWait;
+  if (pending && !ctx.clicked && phase !== 'check') {
+    if (pending.autoSaving) return reply('waiting', '平台已开始自动保存，请等待回执');
+    if (pending.interrupted || Date.now() >= pending.until || document.visibilityState !== 'visible' || navigator.onLine === false)
+      return reply('manual', '等待存稿期间页面已变化或等待超时，请手动核对草稿');
+    if (phase === 'save' && !pending.target) return reply('manual', '尚未确认存稿按钮可用，请手动核对草稿');
+  }
+  if (phase === 'probe' && !pending) return reply('manual', '没有待核对的存稿按钮');
   if (key === 'baijiahao' && ctx.saving && !ctx.clicked)
     return {...reply('waiting', '百家号正在保存编辑缓存'), awaitingIdle:true};
   if (ctx.clicked || ctx.saving || phase === 'check') return reply('waiting', '正在等待平台确认草稿，请勿重复点击');
   if ([...document.querySelectorAll(dialog)].some(visible)) return reply('manual', '编辑页有弹窗，请先手动处理');
 
   // 白名单只接受明确的存草稿操作，不跟随链接，不点提交型表单或复合按钮。
+  // 首次未找到按钮或控件暂不可用时，只给明确存稿的平台一个短暂的只读观察期。
+  // 知乎、什么值得买等仍沿用原来的自动保存和云端回读。
+  const unavailable = reason => {
+    const waiting = reply('waiting', reason);
+    if (!['xiaoheihe','wechat','baijiahao','toutiao','yidian'].includes(key) || pending?.target) return waiting;
+    if (!pending) ctx.controlWait = {until:Date.now()+6000};
+    return {...waiting,awaitingControl:true};
+  };
   const controls = 'button,input[type=button],a,[role=button],.weui-desktop-btn,.ant-btn,.el-button,.cheetah-btn' + (key === 'wechat' ? ',#js_submit,.js_submit' : '');
   const choices = [...document.querySelectorAll(controls)].filter(el => {
     if (!visible(el) || el.closest(ignore) || el.closest(dialog) || el.parentElement?.closest(controls)) return false;
@@ -194,7 +224,7 @@ function draftInPage({ key, phase, id, hosts }) {
   });
   if (choices.length > 1) return reply('manual', '找到多个草稿按钮，请手动选择');
   const button = choices[0];
-  if (!button) return reply('waiting', '未找到明确的存草稿按钮，正在等待平台自动保存');
+  if (!button) return unavailable('未找到明确的存草稿按钮，正在等待平台自动保存');
   const refuse = () => reply('manual', '无法确认该控件仅保存草稿，请在平台手动保存');
   let target = button;
   if (button.querySelector(controls)) {
@@ -230,7 +260,7 @@ function draftInPage({ key, phase, id, hosts }) {
       n.getAttributeNames().every(k => /^(?:width|height|viewBox|fill|xmlns|fill-rule|clip-rule|d)$/.test(k)));
   for (const el of new Set([button, target])) {
     if (el.matches(':disabled,[disabled]') || el.closest('[aria-disabled=true],[aria-busy=true],.disabled,.is-disabled,[class*=-disabled]') || getComputedStyle(el).pointerEvents === 'none') {
-      return reply('waiting', '存草稿按钮暂不可用，正在等待平台自动保存');
+      return unavailable('存草稿按钮暂不可用，正在等待平台自动保存');
     }
     const meta = ['id','class','aria-label','title','name','value','data-action','onclick'].map(k => {
       const value = el.getAttribute(k) || '';
@@ -242,6 +272,11 @@ function draftInPage({ key, phase, id, hosts }) {
         (el.form && el.type !== 'button') || el.hasAttribute('formaction') ||
         !/^(?:#|javascript:\s*(?:void\(0\))?;?)?$/i.test(el.getAttribute('href') || '')) return refuse();
   }
+  if (phase === 'probe') {
+    pending.target = target;
+    return {...reply('waiting', '存稿按钮已可用，需再次核对稿件'),controlReady:true};
+  }
+  if (pending && (pending.target !== target || Date.now() >= pending.until)) return refuse();
   ctx.clicked = true;
   ctx.saved = false;
   ctx.lastWrite = Date.now();

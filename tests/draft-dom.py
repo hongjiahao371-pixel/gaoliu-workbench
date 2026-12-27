@@ -15,7 +15,7 @@ for(const {key} of PLATFORMS){
   const baseline=draftExpr(key,'baseline');
   const id=baseline.match(/"id":"([a-f0-9-]+)"/)[1];
   result[key]={baseline};
-  for(const phase of ['save','check','dispose']) result[key][phase]=draftExpr(key,phase,{id});
+  for(const phase of ['save','probe','check','dispose']) result[key][phase]=draftExpr(key,phase,{id});
 }
 console.log(JSON.stringify(result));
 """],text=True,cwd=src))
@@ -166,6 +166,25 @@ def run():
         ev('draftState.textContent="保存草稿成功"')
         ev('draftState.remove()')
         check('捕捉已消失的新提示',s,'saved',1,'check')
+        for key in ['baijiahao','toutiao','yidian','xiaoheihe','wechat']:
+            s=init(status,key)
+            assert ev(s['save']).get('awaitingControl')
+            assert ev(s['probe']).get('awaitingControl')
+            if key=='baijiahao':
+                ev('draftState.textContent="保存中"')
+                assert ev(s['probe']).get('awaitingIdle') and ev('count')==0
+                ev('draftState.textContent="已保存"')
+            ev("""()=>{
+                const el = document.createElement('button');
+                el.textContent = '存草稿';
+                el.addEventListener('click',()=>window.count++);
+                document.body.append(el);
+            }""")
+            assert ev(s['probe']).get('controlReady') and ev('count')==0
+            check('延迟渲染后触发首次保存 '+key,s,'waiting',1)
+            check('回执未到不能补点 '+key,s,'waiting',1,'check')
+            ev('draftState.innerText="草稿保存成功"')
+            check('延迟渲染后确认回执 '+key,s,'saved',1,'check')
         s=init('<a id=js_submit class="weui-desktop-btn" href="javascript:;">保存为草稿</a>')
         check('微信草稿按钮明确文字',s,'waiting',1)
         check('微信重用同编号发布不可点',init('<button id=js_submit>发布</button>'),'waiting')
@@ -191,7 +210,11 @@ def run():
         ]:
             check('微信可疑组合控件 '+unsafe,init(unsafe),'manual')
         for disabled in ['disabled','aria-disabled="true"','style="pointer-events:none"']:
-            check('微信内层不可用 '+disabled,init(wx_wrap.replace('<button ','<button '+disabled+' ')),'waiting')
+            s=init(wx_wrap.replace('<button ','<button '+disabled+' '))
+            check('微信内层不可用 '+disabled,s,'waiting')
+            ev('document.querySelector("#js_submit button").removeAttribute('+json.dumps(disabled.split('=')[0])+')')
+            assert ev(s['probe']).get('controlReady') and ev('count')==0
+            check('微信内层可用后只点一次 '+disabled,s,'waiting',1)
         # 路由已由本地模拟 HTML 接管，不向微信发出请求。
         s=init(wx_wrap+status,url='https://mp.weixin.qq.com/cgi-bin/appmsg?t=media/appmsg_edit_v2&action=edit&isNew=1')
         check('微信图文新建页允许唯一草稿动作',s,'waiting',1)
@@ -280,6 +303,46 @@ def run():
         s=init(xsave.replace('save-draft','save-draft publish'),'xiaoheihe',url=bare)
         change_url(assigned)
         check('新增会话不能放宽控件检查',s,'manual')
+        def waiting():
+            s=init(xsave.replace('<button class=', '<button disabled class=',1)+status,'xiaoheihe',url=bare)
+            result=ev(s['save'])
+            assert result.get('awaitingControl') and result['clicked'] is False
+            check('按钮仍然禁用时只能观察',s,'waiting',phase='probe')
+            change_url(assigned)
+            ev('document.querySelector(".editor-publish__save-draft").disabled=false')
+            return s
+        s=waiting()
+        assert ev(s['probe']).get('controlReady') and ev('count')==0
+        check('小黑盒按钮准备好后只读核对不能点击',s,'waiting',phase='check')
+        check('小黑盒按钮恢复后点击一次',s,'waiting',1)
+        check('小黑盒等待结束后不得再点',s,'waiting',1)
+        for mutate in [
+            'history.replaceState(null,"",location.pathname+"?draft_session_id=other")',
+            'document.body.insertAdjacentHTML("beforeend","<button>保存草稿</button>")',
+            'document.body.insertAdjacentHTML("beforeend","<div role=dialog>确认</div>")',
+            'const el=document.querySelector(".editor-publish__save-draft");el.replaceWith(el.cloneNode(true))',
+            'editor.innerText="另外一篇"',
+            'document.querySelector(".editor-publish__save-draft").classList.add("publish")',
+            'window[Symbol.for("gaoliu.draft.feedback")].controlWait.until=Date.now()-1',
+        ]:
+            s=waiting()
+            assert ev(s['probe']).get('controlReady')
+            ev('()=>{'+mutate+'}')
+            check('复读后状态变化不补点 '+mutate,s,'manual')
+        s=waiting()
+        ev('document.querySelector(".editor-publish__save-draft").click()')
+        check('用户已自行保存不补点',s,'manual',1,'probe')
+        s=waiting()
+        ev('draftState.innerText="正在保存"')
+        ev('draftState.innerText=""')
+        assert not ev(s['probe']).get('controlReady')
+        check('等待期间已开始自动保存不补点',s,'waiting')
+        ev('draftState.innerText="草稿已保存"')
+        check('自动存稿回执照常确认',s,'saved',phase='check')
+        for key in ['zhihu','smzdm']:
+            s=init(status,key,url='http://127.0.0.1/__demo?platform='+key)
+            assert not ev(s['save']).get('awaitingControl')
+            check('仅自动存稿平台不尝试补点 '+key,s,'waiting',phase='check')
         for i,unsafe in enumerate([xsave.replace('<button class=', '<button data-action="publish" class=',1),
             xsave.replace('<path ','<path onclick="published++" '), '<form>'+xsave+'</form>',
             xsave.replace('cpt-editor__publish','other'), xsave.replace('save-draft','save-draft publish')]):

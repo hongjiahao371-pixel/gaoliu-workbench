@@ -649,10 +649,13 @@ async function fillInEditor(T, R, locate, inspect, checkDraft, isHint) {
   if (error) return fail(error);
   if (!(T.rich ? T.html : T.body).trim()) return fail('待写入正文为空，已保留原稿');
 
-  // 草稿预检查到正式写入之间，平台可能自动恢复上次编辑的内容。
+  // 存草稿、后台及批量补填预检之后，平台仍可能自动恢复上次编辑的内容。
   // 每个实际写入点都要重新核对，写标题时正文已经填妥，只检查标题是否仍为空。
+  const pendingHref = T.pendingDocument && location.href;
   function guard(titleOnly = false) {
     if (!checkDraft) return;
+    if (T.pendingDocument && (performance.timeOrigin !== T.pendingDocument || location.href !== pendingHref))
+      throw new Error('补填页面已切换，已停止写入，请核对平台编辑页');
     const current = locate(R, T.requireTitle, T.rich, true);
     if (current.error || current.title !== title || current.body !== body)
       throw new Error('平台编辑框已变化，请到编辑页核对后再试');
@@ -1016,15 +1019,15 @@ async function fillInEditor(T, R, locate, inspect, checkDraft, isHint) {
   return { filled:writeTitle ? 2 : 1, bodyWritten:true, titleWritten:writeTitle, detail, url:location.href };
 }
 
-function fillExpr(task, rule) { return editorExpr(task, rule, false); }
+function fillExpr(task, rule, pendingDocument) { return editorExpr(task, rule, false, pendingDocument); }
 function readbackExpr(task, rule) { return editorExpr(task, rule, true); }
-function editorExpr(task, rule, checkOnly) {
-  const draft = task.delivery === 'draft' && !checkOnly;
+function editorExpr(task, rule, checkOnly, pendingDocument) {
+  const guarded = !checkOnly && (task.delivery === 'draft' || !!pendingDocument);
   const { checkEmpty, editorHint } = require('./draft_guard');
-  const guard = draft ? checkEmpty.toString() : 'null';
+  const guard = guarded ? checkEmpty.toString() : 'null';
   const data = {
-    checkOnly, draft:task.delivery === 'draft', platform:task.platform || '', title:task.title || '', body:task.body || '', html:task.bodyHtml || '',
-    requireTitle:(draft || !!task.title) && pBy(task.platform)?.kind === 'article', rich:!!task.rich, markdown:!!task.markdown, verifyCards:!!task.verifyCards
+    checkOnly, pendingDocument, draft:task.delivery === 'draft', platform:task.platform || '', title:task.title || '', body:task.body || '', html:task.bodyHtml || '',
+    requireTitle:(guarded || !!task.title) && pBy(task.platform)?.kind === 'article', rich:!!task.rich, markdown:!!task.markdown, verifyCards:!!task.verifyCards
   };
   return '(async function(){var T=' + JSON.stringify(data) + ';var R=' + JSON.stringify(rule || {}) +
     ';return (' + fillInEditor.toString() + ')(T,R,(' + findEditors.toString() + '),(' + inspectContent.toString() + '),(' + guard + '),(' + editorHint.toString() + '));})()';

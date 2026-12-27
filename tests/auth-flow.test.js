@@ -188,7 +188,8 @@ test('资料、操作日志与已记住的设备可跨重启，初始化码、�
   await api('auth/profile',cookie,{...profile,nickname:'测'.repeat(25)},400);
   await api('auth/profile',cookie,profile);
   const before = await api('auth/me',cookie);
-  await api('task-status',cookie,{id:'local',status:'done'});
+  const {tasksRevision}=await api('tasks',cookie);
+  const marked=await api('task-status',cookie,{id:'local',status:'done',tasksRevision});
   await api('backups/now',cookie,{});
   await stop(); await start();
   const me = await api('auth/me',cookie);
@@ -201,6 +202,9 @@ test('资料、操作日志与已记住的设备可跨重启，初始化码、�
   assert.ok(me.events.every(e=>e.at>0 && e.device && e.ip));
   const snapshot=await api('store',cookie);
   assert.equal(snapshot.store.tasks[0].status,'done');
+  assert.notEqual(snapshot.tasksRevision,marked.tasksRevision);
+  await api('task-status',cookie,{id:'local',status:'undo',tasksRevision:marked.tasksRevision},409);
+  assert.equal((await api('tasks',cookie)).tasks[0].status,'done');
   const dump=JSON.stringify([me,snapshot])+fs.readdirSync(path.join(data,'backups')).map(file=>
     fs.readFileSync(path.join(data,'backups',file),'utf8')).join('');
   const identity = fs.readFileSync(path.join(data,'access','identity.json'),'utf8');
@@ -213,7 +217,8 @@ test('资料、操作日志与已记住的设备可跨重启，初始化码、�
 test('本地管理员恢复须明确确认，重置使旧会话失效并保留稿件与日志',async t=>{
   const {api,cli,start,stop,request,signIn,setupKey}=await isolated(t);
   const creds=credentials(), cookie=await signIn({...creds,setupKey},true);
-  await api('task-status',cookie,{id:'local',status:'done'});
+  const {tasksRevision}=await api('tasks',cookie);
+  await api('task-status',cookie,{id:'local',status:'done',tasksRevision});
   await stop();
   assert.notEqual(cli('init').status,0);
   assert.notEqual(cli('reset').status,0);
