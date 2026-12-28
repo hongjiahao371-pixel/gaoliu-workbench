@@ -10,6 +10,7 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { CDP } = require('./cdp');
 const PF = require('./platform');
+const WXImages = require('./wechat_images');
 const IMP = require('./importer');
 const AI = require('./ai');
 const SC = require('./style_cloner');
@@ -928,7 +929,7 @@ async function prepareWechatHtml(page, html, onStep) {
 
   let cred = await getWechatUploadCred(page);
   let refresh = null, sessionError = null, rejected = 0, cursor = 0, done = 0;
-  const urls = new Map(), errors = [];
+  const urls = new Map(), originals = new Map(), errors = [];
   const progress = () => onStep && onStep('正在上传微信公众号配图 ' + done + '/' + srcList.length + '…');
 
   async function upload(info) {
@@ -955,6 +956,7 @@ async function prepareWechatHtml(page, html, onStep) {
         const info = resolveImgSourceBuffer(src);
         if (!info.buf || !info.buf.length) throw new Error('本地图片缺失，请检查素材库');
         urls.set(src, await upload(info));
+        originals.set(src, {src,hash:WXImages.digest(info.buf)});
       } catch (e) {
         errors.push('第 ' + (idx + 1) + ' 张：' + e.message);
       } finally {
@@ -966,13 +968,16 @@ async function prepareWechatHtml(page, html, onStep) {
   progress();
   await Promise.all(Array.from({ length: Math.min(3, srcList.length) }, worker));
   if (sessionError) throw sessionError;
+  // 上传去重且并行，配图核对必须按正文顺序逐次记录，含重复引用与上传失败的空位。
+  const ordered = [];
   const out = html.replace(/<img\b[^>]*>/gi, function (tag) {
     const src = tag.match(/\ssrc="([^"]+)"/i);
     const url = src && urls.get(src[1]);
+    ordered.push(url ? originals.get(src[1]) : null);
     if (!url) return tag;
     return tag.replace(/\sdata-src="[^"]*"/gi, '').replace(/\ssrc="[^"]+"/i, () => ' src="' + url + '" data-src="' + url + '"');
   });
-  return { html: out, uploaded: urls.size, total: srcList.length, errors };
+  return { html: out, uploaded: urls.size, total: srcList.length, errors, ordered };
 }
 
 /* 一点号官方图床自动直传（Node.js 原生二进制流 + 3 路并发 + SHA1 复用缓存）：
@@ -2437,7 +2442,7 @@ async function confirmBaijiahaoDraft(task,page,rule,baseline,onStep,delivered,re
   }
 }
 
-async function savePlatformDraft(task, page, rule, baseline, onStep, delivered = task) {
+async function savePlatformDraft(task, page, rule, baseline, onStep, delivered = task, wxOriginals) {
   const { draftExpr } = require('./drafts');
   const current = async () => {
     const target = await findDraftTab(task);
@@ -2520,9 +2525,26 @@ async function savePlatformDraft(task, page, rule, baseline, onStep, delivered =
     return cloud || {ok:false,reason:'知乎提示已保存，但未核实云端标题与正文，请重开草稿查看'};
   }
   if (result?.state === 'saved') {
-    const final = await cdp.evaluate(await current(), read, 12000);
+    const compare = task.platform === 'wechat' && task.delivery === 'draft' && wxOriginals?.length;
+    const finalRead = compare ? PF.readbackExpr(delivered,rule,{href:page.url,id:baseline.id,wechatImages:true}) : read;
+    const editor = await current();
+    const final = await cdp.evaluate(editor, finalRead, 12000);
     if (final?.verified !== true) return {ok:false,reason:'平台返回保存提示，但最终稿件未能核对。请到草稿箱检查标题和正文'};
-    return {ok:true,layoutWarning:final.layoutWarning,detail:result.reason || '平台已确认存稿，请手动发布'};
+    const detail = result.reason || '平台已确认存稿，请手动发布';
+    if (compare) {
+      onStep('已存草稿，正在逐张核对微信配图内容和顺序…');
+      const matched = await WXImages.verifyWechatImages(cdp,editor,wxOriginals,final.wechatImages,resolveImgSourceBuffer);
+      // 检查缓存期间可能换页、换图或发生手改。复读只检查，不再触发保存。
+      const latest = await current();
+      const after = await cdp.evaluate(latest,finalRead,12000);
+      if (latest.url !== editor.url || !after?.verified)
+        return {ok:false,reason:'草稿保存后页面或内容已变化，请在微信草稿箱核对'};
+      const same = matched && JSON.stringify(final.wechatImages) === JSON.stringify(after.wechatImages);
+      const layoutWarning = [...new Set([final.layoutWarning, after.layoutWarning].filter(Boolean))].join('，');
+      const imageWarning = same ? '' : '未能确认微信配图内容和顺序，请在草稿箱核对';
+      return {ok:true,layoutWarning,imageWarning,detail:same ? detail + '；微信配图内容及顺序已核对' : detail};
+    }
+    return {ok:true,layoutWarning:final.layoutWarning,detail};
   }
   if (zhihu && result?.state === 'waiting') {
     const target = await current();
@@ -2589,7 +2611,7 @@ async function fillOne(task, opts) {
   if (!sameDraftPlatform(page,task.platform)) return {ok:false,reason:'创作页与目标平台不符，未写入'};
   const extraDetail = [];
   if (autoOpenedNote) extraDetail.push(autoOpenedNote);
-  let fillTask = task;
+  let fillTask = task, wxOriginals;
   if (task.rich && task.bodyHtml) {
     // 用户粘贴的 HTML 也可能带单引号和空格，统一成后续配图处理使用的 src="…"。
     // 旧版页面和历史任务可能仍带有微信会拦截的渐变高亮。只改本次送入编辑器的副本。
@@ -2634,6 +2656,7 @@ async function fillOne(task, opts) {
     try {
       const wxRes = await prepareWechatHtml(page, fillTask.bodyHtml, onStep);
       fillTask = Object.assign({}, fillTask, { bodyHtml: wxRes.html });
+      wxOriginals = wxRes.ordered;
       if (wxRes.total && !wxRes.uploaded) {
         return { ok: false, reason: '微信配图上传失败（0/' + wxRes.total + '）：' + (wxRes.errors[0] || '请检查登录状态') + '。未写入编辑器，请刷新公众号页面后手动重试' };
       }
@@ -2743,7 +2766,7 @@ async function fillOne(task, opts) {
       if (state.images !== expected.length) {
         return { ok: false, reason: '微信配图校验失败，编辑器中识别到 ' + state.images + '/' + expected.length + ' 张，请核对缺图或待转存图片。' + extraDetail.join('；') };
       }
-      if (expected.length) detail.push('微信编辑器已核对 ' + state.images + ' 张配图');
+      if (expected.length) detail.push((drafting ? '微信编辑器识别到 ' : '微信编辑器已核对 ') + state.images + ' 张配图');
     }
     let filled = r.filled || 0;
     let coverPending = !!task.coverFile && !firstCover;
@@ -2779,10 +2802,11 @@ async function fillOne(task, opts) {
     }
     if (drafting) {
       task.filledAt = Date.now();
-      const saved = await savePlatformDraft(task,page,rule,session,onStep,fillTask);
+      const saved = await savePlatformDraft(task,page,rule,session,onStep,fillTask,wxOriginals);
       if (!saved.ok) return {ok:false,filled,reason:[saved.reason,...detail].join('；')};
-      const checks = [saved.layoutWarning && '排版', coverPending && '封面'].filter(Boolean);
-      const warning = checks.length ? checks.join('和') + '待核对' + (saved.layoutWarning ? '，' + saved.layoutWarning : '') : '';
+      const checks = [saved.layoutWarning && '排版', saved.imageWarning && '配图', coverPending && '封面'].filter(Boolean);
+      const label = checks.length === 3 ? '排版、配图和封面' : checks.join('和');
+      const warning = [label && label + '待核对', saved.layoutWarning, saved.imageWarning].filter(Boolean).join('，');
       return {ok:true,draftSaved:true,filled,detail:[warning,saved.detail,...detail].filter(Boolean).join('；')};
     }
     if (task.coverFile) task.coverVerified = !coverPending && typeof binding.verifyCover === 'function';
@@ -3497,7 +3521,7 @@ const server = http.createServer(async function (req, res) {
       const activeJob = Array.from(pushJobs.values()).find(job => job.status === 'running');
       return reply({
         activeJob,
-        ok: true, service: true, version:'2.7.0', tasksRevision, busy:fillBusy, browser: alive, browserName: browserName, tabs: tabs,
+        ok: true, service: true, version:'2.7.1', tasksRevision, busy:fillBusy, browser: alive, browserName: browserName, tabs: tabs,
         dockerMode: DOCKER_MODE, vncPort: VNC_PORT, authEnabled: auth.enabled,
         vncProtected: !!VNC_PORT && auth.enabled,
         backupCount: bks.length, lastBackupAt: bks.length ? bks[0].mtime : 0,

@@ -744,6 +744,8 @@ async function fillInEditor(T, R, locate, inspect, checkDraft, isHint, route, id
   const reviewDraft = T.draft && ['toutiao','zhihu','smzdm','xiaoheihe','baijiahao'].includes(T.platform);
   // 微信长图文的粘贴可能先开始加载图片，稍后才整体插入正文。延长等待不放宽排版核对。
   const wxDraft = T.platform === 'wechat' && T.draft && T.rich && !T.checkOnly;
+  // 只有保存后的专用请求将转存提醒交给服务端逐图判定。其他回读和其他警告保持不变。
+  const captureWechat = T.platform === 'wechat' && T.draft && T.checkOnly && T.rich && T.binding?.wechatImages === true;
   const originalHref = wxDraft && location.href;
   const started = Date.now();
   const paragraphCode = reviewDraft && ['toutiao','xiaoheihe'].includes(T.platform);
@@ -894,7 +896,7 @@ async function fillInEditor(T, R, locate, inspect, checkDraft, isHint, route, id
         }
         if (before[i] !== now[i] || (old && old.url !== now[i])) uncertain++;
       }
-      if (uncertain) warnings.push(uncertain + ' 张图经平台转存，请核对图片内容和顺序');
+      if (uncertain && !captureWechat) warnings.push(uncertain + ' 张图经平台转存，请核对图片内容和顺序');
     }
     if (dest.pending && (T.checkOnly || T.platform !== 'wechat')) problems.push('有 ' + dest.pending + ' 张配图仍为临时地址，未确认转存');
     if (src.styles.size) {
@@ -1050,6 +1052,14 @@ async function fillInEditor(T, R, locate, inspect, checkDraft, isHint, route, id
     }
     return { verified:!result.problems.length, reason:result.problems.join('，'),
       ...(T.binding?.capturePictures && evidence ? {pictures:evidence} : {}),
+      ...(captureWechat && !result.problems.length ? {wechatImages:lastRead.pictures.map(img => {
+        const url = img.currentSrc;
+        const lazy = img.getAttribute('data-src');
+        if (!img.complete || !url || url !== img.src || (lazy && lazy !== url) ||
+            !img.getBoundingClientRect().width || !img.getBoundingClientRect().height ||
+            typeof img.checkVisibility !== 'function' || !img.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})) return null;
+        return {url,w:img.naturalWidth,h:img.naturalHeight};
+      })} : {}),
       ...(result.warnings?.length ? { layoutWarning:result.warnings.join('，') } : {}) };
   }
   // 一些平台在事件结束后才异步过滤 HTML。首次读回通过后，再等标题写入和页面更新并复核。

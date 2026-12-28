@@ -10,6 +10,7 @@ from browser_smoke import click, goto, isolated
 DEFAULTS = ('wechat', 'zhihu', 'toutiao', 'baijiahao', 'smzdm', 'xiaoheihe', 'yidian')
 DYNAMIC = ('weibo', 'xiaohongshu', 'bili_dynamic', 'juejin_pins')
 MODES = dict(wechat='draft', toutiao='draft', zhihu='fill', weibo='fill')
+WECHAT_RECEIPT = '已在微信草稿箱核对本次草稿编号和标题，请手动发布；微信配图内容及顺序已核对；标题已核对'
 
 
 def run(url, data):
@@ -39,7 +40,7 @@ def run(url, data):
         if path == '/api/push-progress':
             for t, item in zip(tasks, job['items']):
                 status, note = {
-                    'wechat': ('draft_saved', '平台已确认保存'),
+                    'wechat': ('draft_saved', WECHAT_RECEIPT),
                     'toutiao': ('draft_unknown', '未收到保存回执，请核对草稿箱'),
                 }.get(t['platform'], ('filled', '已写入编辑器'))
                 t.update(status=status, note=note, filledAt=t['createdAt'])
@@ -115,15 +116,25 @@ def run(url, data):
         receipt = page.locator('#pushResultBody')
         expect(receipt).to_contain_text('1 个已存草稿 · 1 个待核对 · 2 个仅填入')
         page.wait_for_function('!isPushing')
-        for item in ('封面', '排版和封面'):
-            badge, action = page.evaluate("""item => {
-                const note = item+'待核对，检查平台预览';
-                return [statusPill({status:'draft_saved',note}), draftAction(note)];
-            }""", item)
+        expect(receipt.locator('.receipt').filter(has_text='微信公众号').locator('.pill.ok')).to_have_text('草稿保存成功')
+        for item in ('封面', '排版', '排版和封面', '配图', '排版和配图', '配图和封面', '排版、配图和封面'):
+            badge, action = page.evaluate("""note => [
+                statusPill({platform:'wechat',status:'draft_saved',note}), draftAction(note)
+            ]""", f'{item}待核对，检查平台预览；{WECHAT_RECEIPT}')
             assert f'已存草稿 · {item}待核对' in badge and 'pill warn' in badge
             assert action == f'去核对{item} ↗'
-        assert "已存草稿 · 排版待核对" in page.evaluate(
-            "()=>statusPill({status:'draft_saved',note:'排版待核对，加粗保留 2/3'})")
+        for overrides, label in [
+            ({'note': '排版待核对，2 张图经平台转存，请核对图片内容和顺序'}, '已存草稿 · 排版待核对'),
+            ({'note': '微信编辑器已核对 2 张配图'}, '已存草稿 · 待我发布'),
+            ({'note': '微信配图内容及顺序已核对失败'}, '已存草稿 · 待我发布'),
+            ({'status': 'draft_unknown'}, '草稿待核对'),
+            ({'manualDraftAt': 123}, '手动确认已存稿'),
+            ({'platform': 'zhihu'}, '已存草稿 · 待我发布'),
+        ]:
+            task = dict(platform='wechat', status='draft_saved', note=WECHAT_RECEIPT)
+            task.update(overrides)
+            badge = page.evaluate('task => statusPill(task)', task)
+            assert label in badge and '草稿保存成功' not in badge, badge
         assert len(starts) == 1 and len(starts[0]) == len(MODES), starts
         assert {t['platform']: t['delivery'] for t in starts[0]} == MODES
         ids = {t['platform']: t['id'] for t in tasks}
@@ -161,6 +172,8 @@ def run(url, data):
         assert focused[-1] == {'id': ids['toutiao']}
         filter_rows('待我发布', 1)
         expect(ledger.locator('tbody')).to_contain_text('微信公众号')
+        expect(ledger.locator('tbody .pill.ok')).to_have_text('草稿保存成功')
+        expect(ledger.locator('[data-act="task-open"]')).to_contain_text('去手动发布')
         expect(ledger.locator('[data-act="task-retry"]')).to_have_count(0)
         # 历史任务仍保留旧主题，复制到公众号时同样需要转换渐变，原记录保持不变。
         original = '<p style="background:linear-gradient(transparent 50%,#ffb700 50%)">高亮正文</p>'
@@ -217,6 +230,15 @@ def run(url, data):
         }''')
         assert len(calls)==2 and 'confirmedCopies' not in calls[0]
         assert '再存一份' in dialogs[-1] and calls[1]['confirmedCopies']==[ids['toutiao']]
+        wechat = next(it for it in job['items'] if it['platform'] == 'wechat')
+        page.evaluate("""item => renderPushProgressModal({
+            status:'done', done:1, total:1, items:[item]
+        }, true)""", wechat)
+        expect(receipt.locator('.pill.ok')).to_have_text('草稿保存成功')
+        expect(receipt.locator('.receipt-banner')).to_contain_text('手动发布')
+        expect(receipt).not_to_contain_text('待核对')
+        expect(receipt.locator('.receipt .summary')).to_have_text('微信配图内容及顺序已核对')
+        print('OK 微信配图核实后回执与台账显示保存成功，排版、封面、手工确认和历史状态保持区分')
         assert len(starts) == 1 and not errors, errors
         print('OK 台账筛选、原标签关闭提示、标记已发与撤销、草稿入口，未发布或重复推送')
         browser.close()

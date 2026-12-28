@@ -282,6 +282,19 @@ def run():
             proof=page.evaluate(renamed)
             assert proof['verified'] and '核对' in proof['layoutWarning'],proof
             cases.append(platform+' 配图已转存')
+            if platform=='wechat':
+                read_cdn=node("console.log(JSON.stringify(P.readbackExpr(input, "+json.dumps(rule)+",{wechatImages:true})))",
+                              {**task,'bodyHtml':source.replace('https://example.invalid','/api/media')})
+                evidence=page.evaluate(read_cdn)
+                assert evidence['verified'] and not evidence.get('layoutWarning') and len(evidence['wechatImages'])==2,evidence
+                assert [v['url'].split('/')[-1] for v in evidence['wechatImages']]==['test.gif','second.gif']
+                page.evaluate("editor.querySelector('img').dataset.src='https://example.invalid/other.gif'")
+                assert page.evaluate(read_cdn)['wechatImages'][0] is None
+                page.evaluate("editor.querySelector('img').removeAttribute('data-src');editor.querySelector('img').style.opacity=0")
+                assert page.evaluate(read_cdn)['wechatImages'][0] is None
+                page.evaluate("editor.querySelector('img').style.opacity=1;editor.querySelector('img').checkVisibility=undefined")
+                assert page.evaluate(read_cdn)['wechatImages'][0] is None
+                cases.append('公众号保存后返回有序配图，拒绝冲突的延迟地址、隐藏图片和无法确认可见的图片')
         # 原页及重开页都发生过图床转存。位置相同、宽高相同也不能漏掉已知图片互换。
         demo='http://127.0.0.1:8790/__demo?platform=toutiao'
         page.route(demo,lambda r:r.fulfill(content_type='text/html',body='<body>'))

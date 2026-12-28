@@ -333,3 +333,110 @@ test('微信新草稿回执丢失，须草稿箱同编号同标题且正文复�
     assert.equal(closed,scenario==='active'?0:opened,scenario);
   }
 });
+
+test('微信按正文记录本次原件，保留重复引用及外链空位，不使用上传完成顺序',async t=>{
+  const f=fixture(t);
+  const other=IMP.saveMediaBuffer(path.join(f.dir,'data'),Buffer.concat([png,Buffer.from('b')]),'image/png');
+  const src=f.task.bodyHtml.match(/src="([^"]+)"/)[1];
+  const list=[other.url,src,other.url,'https://example.invalid/other.png'];
+  const prepared=await f.context.prepareWechatHtml(f.page,list.map(url=>'<img src="'+url+'">').join(''));
+  assert.equal(f.calls.upload,2);
+  assert.deepEqual(Array.from(prepared.ordered,item=>item?.src??null),[...list.slice(0,3),null]);
+  assert.notEqual(prepared.ordered[0].hash,prepared.ordered[1].hash);
+  assert.equal(prepared.ordered[0].hash,prepared.ordered[2].hash);
+});
+
+const WX=require('../wechat_images');
+const remoteUrl='https://mmbiz.qpic.cn/sz_mmbiz_png/test/640?wx_fmt=png&from=appmsg';
+function pictureSession(pg,bytes=png,opts={}) {
+  return async run=>run(async(method,params)=>{
+    if(method==='Page.enable')return {};
+    if(method==='Page.getResourceTree')return {frameTree:{frame:{id:'f',url:opts.route||pg.url},
+      resources:[{type:'Image',url:remoteUrl,contentSize:bytes.length,...opts.resource}]}};
+    if(method==='Page.getResourceContent'){
+      assert.equal(params.url,remoteUrl);
+      assert.equal(params.frameId,'f');
+      return {content:bytes.toString('base64'),base64Encoded:true};
+    }
+    if(method==='Page.createIsolatedWorld')return {executionContextId:5};
+    if(method==='Runtime.callFunctionOn'){
+      assert.equal(params.executionContextId,5);
+      assert.equal(params.functionDeclaration,WX.samePixels.toString());
+      assert.deepEqual(params.arguments.map(a=>a.value),[png.toString('base64'),bytes.toString('base64'),1,1]);
+      return {result:{value:opts.same===true}};
+    }
+    throw Error('unexpected call');
+  });
+}
+
+test('微信只信任当前页面已加载的响应，缓存缺失、同尺寸换图及动态内容不降级猜测',async()=>{
+  const page={url:editor},picture={url:remoteUrl,w:1,h:1};
+  const original={src:'s',hash:WX.digest(png)}, local=()=>({buf:png});
+  const check=(bytes,opts={},images=[picture],inputs=[original],resolve=local)=>WX.verifyWechatImages({
+    session:(_,run)=>pictureSession(page,bytes,opts)(run)
+  },page,inputs,images,resolve);
+  const other=Buffer.concat([png,Buffer.from('other')]);
+  assert.equal(await check(png),true);
+  assert.equal(await check(other),false);
+  assert.equal(await check(other,{same:true}),true);
+  assert.equal(await check(Buffer.concat([png,Buffer.from('acTL')]),{same:true}),false);
+  assert.equal(await check(png,{},[picture,picture],[original,original]),true);
+  assert.equal(await check(png,{},[picture,picture],[original,{src:'b',hash:WX.digest(other)}]),false);
+  assert.equal(await check(png,{},[picture,picture]),false);
+  assert.equal(await check(png,{},[null]),false);
+  assert.equal(await check(png,{},[{...picture,w:0}]),false);
+  assert.equal(await check(png,{},[{...picture,h:-1}]),false);
+  assert.equal(await check(png,{},[picture],[null]),false);
+  assert.equal(await check(png,{},[picture],[original],()=>({buf:other})),false);
+  assert.equal(await check(png,{route:editor+'#new'}),false);
+  for(const resource of [{type:'Other'},{contentSize:99999999},{failed:true},{canceled:true},{url:'https://example.org'}])
+    assert.equal(await check(png,{resource}),false);
+  const evil=remoteUrl.replace('.cn/', '.cn.example.org/');
+  assert.equal(await check(png,{resource:{url:evil}},[{...picture,url:evil}]),false);
+  assert.equal(await WX.verifyWechatImages({session:async()=>{throw Error('timeout')}},page,[original],[picture],local),false);
+});
+
+test('微信成功回执和逐图、逐段复读缺一不可，缓存失败或比较期间换图不重存',async t=>{
+  const f=fixture(t);
+  const page={id:'wechat',url:editor};
+  const task={...f.task,delivery:'draft',id:'case'};
+  vm.runInContext('draftTabs',f.context).set(task.id,{id:page.id,task});
+  const client=vm.runInContext('cdp',f.context);
+  client.pages=async()=>[page];
+  const inputs=[{src:task.bodyHtml.match(/src="([^"]+)"/)[1],hash:WX.digest(png)}];
+  for(const scenario of ['ok','timeout','changed','edited','missing','other-warning','no-receipt','misread']){
+    let saves=0, reads=0, compares=0;
+    client.session=async(_,run)=>{
+      compares++;
+      if(scenario==='timeout')throw Error('timeout');
+      return pictureSession(page)(run);
+    };
+    client.evaluate=async(pg,expr)=>{
+      if(expr.includes('"phase":"save"')){
+        saves++;
+        return scenario==='no-receipt'?{state:'failed',reason:'存稿失败'}:{state:'saved',reason:'已保存'};
+      }
+      assert.match(expr,/function fillInEditor/);
+      if(!expr.includes('"wechatImages":true'))return {verified:true,layoutWarning:'2 张图经平台转存，请核对图片内容和顺序'};
+      ++reads;
+      const changed=scenario==='changed'&&reads===2;
+      return {verified:scenario!=='misread'&&!(scenario==='edited'&&reads===2),
+        wechatImages:scenario==='missing'?[null]:[{url:remoteUrl+(changed?'&other=2':''),w:1,h:1}],
+        layoutWarning:scenario==='other-warning'?'其他样式提醒':''};
+    };
+    const r=await f.context.savePlatformDraft(task,page,PF.pBy('wechat'),{id:'bound'},()=>{},task,inputs);
+    assert.equal(saves,1,scenario);
+    assert.equal(r.ok,!['no-receipt','edited','misread'].includes(scenario),scenario);
+    assert.equal(compares,['missing','misread','no-receipt'].includes(scenario)?0:1,scenario);
+    if(scenario==='ok'){
+      assert.match(r.detail,/；微信配图内容及顺序已核对$/);
+      assert.equal(r.layoutWarning,'');
+      assert.equal(reads,2);
+    } else if(scenario==='other-warning')assert.equal(r.layoutWarning,'其他样式提醒');
+    else if(r.ok){
+      assert.equal(r.layoutWarning,'');
+      assert.match(r.imageWarning,/未能确认微信配图/);
+      assert.doesNotMatch(r.detail,/微信配图内容及顺序已核对/);
+    }
+  }
+});

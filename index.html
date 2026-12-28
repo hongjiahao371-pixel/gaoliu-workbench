@@ -1178,7 +1178,7 @@
         <span class="ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1Z"/></svg></span>
         账号与设置
       </div>
-      <div class="ver"><span>v2.7.0 · NAS 工作台</span></div>
+      <div class="ver"><span>v2.7.1 · NAS 工作台</span></div>
     </div>
   </aside>
   <div class="main">
@@ -3434,8 +3434,12 @@ function viewDocs(){
 }
 
 function draftReview(note){
-  var m=/^(排版和封面|排版|封面)待核对/.exec(note||'');
+  var m=/^(排版、配图和封面|排版和配图|排版和封面|配图和封面|排版|配图|封面)待核对/.exec(note||'');
   return m?m[1]:'';
+}
+function verifiedWechatDraft(t){
+  return t.platform==='wechat'&&t.status==='draft_saved'&&!t.manualDraftAt&&!draftReview(t.note)&&
+    typeof t.note==='string'&&t.note.split('；').includes('微信配图内容及顺序已核对');
 }
 function draftAction(note){
   var review=draftReview(note);
@@ -3455,6 +3459,7 @@ function filterLedger(){
 function statusPill(t){
   if(t.status==='draft_saved'&&t.manualDraftAt)return '<span class="pill ok">手动确认已存稿</span>';
   if(t.status==='draft_saved'&&draftReview(t.note))return '<span class="pill warn">已存草稿 · '+draftReview(t.note)+'待核对</span>';
+  if(verifiedWechatDraft(t))return '<span class="pill ok">草稿保存成功</span>';
   if(t.status==='draft_saved')return '<span class="pill ok">已存草稿 · 待我发布</span>';
   if(t.status==='draft_unknown')return '<span class="pill warn">草稿待核对</span>';
   if(t.status==='published')return '<span class="pill ok">已发布（读到成功提示）</span>';
@@ -4482,7 +4487,11 @@ document.addEventListener('click',async function(e){
         var rr2=await updateLedger('/api/tasks',{retryId:tr.id});
         if(!rr2.ok)return;
         var one=rr2.results&&rr2.results[id];
-        if(tr.delivery==='draft')toast((rr2.tasks.find(function(x){return x.id===id;})||{}).status==='draft_saved'?'已存草稿，请手动发布':'未确认存稿，请核对台账');
+        if(tr.delivery==='draft'){
+          var retried=rr2.tasks.find(function(x){return x.id===id;})||{};
+          toast(retried.status!=='draft_saved'?'未确认存稿，请核对台账':draftReview(retried.note)?'已存草稿，请核对'+draftReview(retried.note):
+            verifiedWechatDraft(retried)?'草稿保存成功，请手动发布':'已存草稿，请手动发布');
+        }
         else toast(one&&one.ok?'已重新填入编辑器：'+(one.detail||''):'还没填入：'+((one&&one.reason)||'页面未打开'));
         render();
       }finally{isPushing=false;}
@@ -5086,15 +5095,17 @@ function renderPushProgressModal(job,forceOpen){
   var unknown=items.filter(function(it){return it.outcome==='draft_unknown';}).length;
   var filled=items.filter(function(it){return it.outcome==='filled';}).length;
   var hasDraft=items.some(function(it){return it.delivery==='draft';});
+  function draftTask(it){return {platform:it.platform,status:it.outcome,note:it.detail};}
   $('pushResultTitle').textContent=running?'正在推送 · '+job.done+' / '+job.total:
     (job.status==='failed'?'推送中断':'推送结果')+' · '+(saved+filled)+' / '+job.total+' 个平台完成';
   var banner=job.status==='failed'?job.error:running?'关闭窗口后会继续处理，请勿在远程浏览器中切换或编辑稿件。':
+    items.length===1&&verifiedWechatDraft(draftTask(items[0]))?'已存入微信公众号草稿箱，请在公众号后台手动发布。':
     (hasDraft?[saved+' 个已存草稿',unknown?unknown+' 个待核对':'',filled?filled+' 个仅填入':''].filter(Boolean).join(' · ')+'。请在平台内核对并手动发布。':'仅填入编辑器，请核对后自行保存或发布。');
   var rows=items.map(function(it){
     var p=pBy(it.platform),o=it.outcome,inProgress=it.state==='running',queued=it.state==='queued';
     var badge=inProgress?'<span class="pill warn">进行中</span>':queued?'<span class="pill">排队中</span>':
-      o==='filled'?'<span class="pill ok">已填入编辑器</span>':o==='draft_saved'||o==='draft_unknown'?statusPill({status:o,note:it.detail}):'<span class="pill bad">未完成</span>';
-    var msg=inProgress||queued?it.step:(it.detail||it.step||'请到分发台账查看');
+      o==='filled'?'<span class="pill ok">已填入编辑器</span>':o==='draft_saved'||o==='draft_unknown'?statusPill(draftTask(it)):'<span class="pill bad">未完成</span>';
+    var msg=inProgress||queued?it.step:verifiedWechatDraft(draftTask(it))?'微信配图内容及顺序已核对':(it.detail||it.step||'请到分发台账查看');
     var action=o==='draft_saved'?draftAction(it.detail):o==='draft_unknown'?'去核对 ↗':'查看编辑器 ↗';
     return '<div class="receipt"><span class="picon" style="background:'+p.color+'">'+esc(p.icon)+'</span>'+
       '<div class="grow"><strong>'+esc(p.name)+'</strong>'+badge+
@@ -5150,7 +5161,8 @@ async function pushKeys(keys, showDetail){
     var doneTasks=state.tasks.filter(function(t){return ids[t.id];});
     var saved=doneTasks.filter(function(t){return t.status==='draft_saved';}).length;
     var filled=doneTasks.filter(function(t){return t.status==='filled';}).length;
-    if(showDetail)toast([saved?saved+' 个已存草稿':'',filled?filled+' 个仅填入':'',tasks.length>saved+filled?(tasks.length-saved-filled)+' 个待处理':''].filter(Boolean).join(' · '));
+    if(showDetail)toast(tasks.length===1&&doneTasks.length===1&&verifiedWechatDraft(doneTasks[0])?'草稿保存成功，请手动发布':
+      [saved?saved+' 个已存草稿':'',filled?filled+' 个仅填入':'',tasks.length>saved+filled?(tasks.length-saved-filled)+' 个待处理':''].filter(Boolean).join(' · '));
     await poll();if(view!=='workbench')render();
     return doneTasks;
   }finally{
