@@ -1,13 +1,11 @@
-name: 发布稿流私有镜像
+name: 发布稿流公开镜像
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
 
-permissions:
-  contents: read
-  packages: write
+permissions: {}
 
 concurrency:
   group: gaoliu-ghcr-main
@@ -15,7 +13,10 @@ concurrency:
 
 jobs:
   publish:
-    if: github.ref == 'refs/heads/main' && github.event.repository.private && github.repository == 'hongjiahao371-pixel/gaoliu-workbench'
+    permissions:
+      contents: read
+      packages: write
+    if: github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public' && github.repository == 'hongjiahao371-pixel/gaoliu-workbench'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
@@ -51,7 +52,7 @@ jobs:
       - name: 在空数据容器中验证登录、远程桌面和模拟存稿
         run: ./tests/docker-smoke.sh "$CANDIDATE"
 
-      - name: 发布私有镜像并核对摘要
+      - name: 发布公开镜像并核对摘要
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -63,25 +64,64 @@ jobs:
     if: needs.publish.outputs.digest != ''
     runs-on: ubuntu-24.04
     permissions:
-      packages: read
-    timeout-minutes: 10
+      contents: read
+    timeout-minutes: 15
     env:
       IMAGE: ghcr.io/hongjiahao371-pixel/gaoliu-workbench
       DIGEST: ${{ needs.publish.outputs.digest }}
       VERSION: ${{ needs.publish.outputs.version }}
     steps:
-      - name: 在独立机器上只读拉取并检查三个标签
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DOCKER_CONFIG: ${{ runner.temp }}/gaoliu-verify
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: 在新机器上匿名拉取三个标签，核对摘要、来源和版本
         run: |
           set -euo pipefail
-          mkdir -m 700 -p "$DOCKER_CONFIG"
-          trap 'rm -f "$DOCKER_CONFIG/config.json"' EXIT
-          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          for tag in "sha-${GITHUB_SHA:0:12}" "$VERSION" latest; do
-            docker pull "$IMAGE:$tag"
-            docker inspect --type image "$IMAGE:$tag" --format '{{json .RepoDigests}}' | jq -e --arg ref "$IMAGE@$DIGEST" 'index($ref) != null'
-            test "$(docker image inspect "$IMAGE:$tag" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$GITHUB_SHA"
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d)
+          printf '{"auths":{}}\n' > "$DOCKER_CONFIG/config.json"
+          echo "DOCKER_CONFIG=$DOCKER_CONFIG" >> "$GITHUB_ENV"
+          for tag in latest "$VERSION" "sha-${GITHUB_SHA:0:12}"; do
+            docker pull --platform linux/amd64 "$IMAGE:$tag"
+            docker image inspect "$IMAGE:$tag" | jq -e \
+              --arg ref "$IMAGE@$DIGEST" --arg source "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              --arg rev "$GITHUB_SHA" --arg version "$VERSION" '
+              .[0] | .Os == "linux" and .Architecture == "amd64" and
+              (.RepoDigests | index($ref) != null) and
+              .Config.Labels["org.opencontainers.image.source"] == $source and
+              .Config.Labels["org.opencontainers.image.revision"] == $rev and
+              .Config.Labels["org.opencontainers.image.version"] == $version'
           done
           echo "三个标签均指向 $IMAGE@$DIGEST"
+
+      - name: 在匿名拉取的镜像中复测登录、远程桌面和模拟存稿
+        run: ./tests/docker-smoke.sh "$IMAGE@$DIGEST"
+
+      - name: 按文档从空目录部署 Compose，验证端口、数据挂载与访问控制
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          cp docker-compose.yml compose.ghcr.yaml "$work/"
+          cd "$work"
+          compose() { docker compose -f docker-compose.yml -f compose.ghcr.yaml "$@"; }
+          compose config --format json | jq -e --arg image "$IMAGE:latest" '
+            .services.gaoliu | .build == null and .image == $image'
+          compose pull gaoliu
+          trap 'compose down' EXIT
+          compose up -d --no-build --pull never gaoliu
+          running_id=$(docker inspect gaoliu -f '{{.Image}}')
+          released_id=$(docker image inspect "$IMAGE@$DIGEST" -f '{{.Id}}')
+          test -n "$running_id"
+          test "$running_id" = "$released_id"
+          docker inspect gaoliu | jq -e --arg path "$work/data" '
+            .[0].Mounts | any(.Destination == "/app/data" and .Source == $path and .RW)'
+          base=http://127.0.0.1:8790
+          curl -fsS --retry 15 --retry-delay 2 --retry-all-errors --max-time 5 "$base/api/auth/state" |
+            jq -e '.ok == true and .authenticated == false and .initialized == false'
+          curl -fsS "$base/" -o login.html
+          grep -q authForm login.html
+          for path in /api/store /remote/vnc.html; do
+            test "$(curl -sS -o /dev/null -w '%{http_code}' "$base$path")" = 401
+          done
+          echo "匿名拉取、空容器复测与 Compose 部署通过。端口 8790，未登录访问数据和远程桌面均返回 401。" >> "$GITHUB_STEP_SUMMARY"

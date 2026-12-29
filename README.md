@@ -6,45 +6,66 @@
 
 *截图使用示例稿件和模拟账号。*
 
-## 从源码首次安装
+## 用公开 Docker 镜像首次安装
 
-准备好 Docker 和 Docker Compose v2。在可信内网的服务器上执行以下命令，首次构建需要联网获取基础镜像、Chromium 和中文字体。
+[GHCR 公开镜像](https://github.com/hongjiahao371-pixel/gaoliu-workbench/pkgs/container/gaoliu-workbench) 目前仅提供 `linux/amd64`（x86-64）。公开发布后支持匿名拉取，无需 GitHub 账号或令牌。可在[发布记录](https://github.com/hongjiahao371-pixel/gaoliu-workbench/actions/workflows/ghcr.yml)查看最近一次匿名部署验证结果。若镜像暂不可用，可[从源码安装](#从源码首次安装)。请在可信内网的 NAS 上选一个**空目录**执行，确保 8790 端口和容器名 `gaoliu` 未被占用。已有实例请先看[数据、升级与恢复](#数据升级与恢复)。
 
 ```sh
-git clone https://github.com/hongjiahao371-pixel/gaoliu-workbench.git
-cd gaoliu-workbench
-docker compose up -d --build
-docker compose exec -T gaoliu node auth-cli.js init
+docker pull ghcr.io/hongjiahao371-pixel/gaoliu-workbench:latest &&
+mkdir -m 700 data &&
+docker run -d --name gaoliu --restart unless-stopped --shm-size=1g \
+  -p 8790:8787 --mount "type=bind,src=$PWD/data,dst=/app/data" \
+  ghcr.io/hongjiahao371-pixel/gaoliu-workbench:latest
 ```
 
-最后一条命令会在终端显示**一次性初始化码**。打开 `http://<NAS-IP>:8790`，填入该码，创建管理员账号并设置 12 至 128 个字符的独立密码。初始化码有效期为 7 天，创建成功后失效。尚未设置管理员时，再次执行 `init` 会替换旧码。升级已有实例时请跳过这一步。
+确认新容器启动成功后，首次安装再执行以下命令。
+
+```sh
+docker exec gaoliu node auth-cli.js init
+```
+
+终端会显示**一次性初始化码**。打开 `http://<NAS-IP>:8790`，填入该码，创建管理员账号并设置 12 至 128 个字符的独立密码。初始化码有效期为 7 天，创建成功后失效。尚未设置管理员时，再次执行 `init` 会替换旧码。升级已有实例时请跳过这一步。
 
 工作台使用单管理员模式。你可以在「账号与设置」管理登录设备、修改密码和查看操作记录。各内容平台仍需在工作台的远程浏览器里分别登录。默认只映射 8790，远程桌面通过已登录的工作台访问。默认地址使用 HTTP，请限制在可信内网使用。远程访问请使用 VPN 或配好 HTTPS 和 WebSocket 转发的反向代理。
 
-## 使用 GHCR 私有镜像
+## 用 Docker Compose 部署
 
-本仓库的 [发布工作流](.github/workflows/ghcr.yml) 在推送到 `main` 或手动运行时构建 `linux/amd64` 镜像。它先在隔离容器运行 Node 回归、首次登录、远程桌面和模拟存稿测试，再用 GitHub Actions 自带的令牌发布。工作流不会登录 NAS，也不会重启运行中的服务。
+### 拉取公开镜像
 
-镜像地址为 `ghcr.io/hongjiahao371-pixel/gaoliu-workbench`。每次发布写入 `sha-<提交号前12位>`、应用版本号和 `latest` 三个标签。同一应用版本再次发布会更新版本标签。回退时可指定上一次成功构建的提交标签，精确的镜像摘要见各次工作流的运行摘要。
-
-已安装 Docker Compose v2.29.7 或更新版本的 NAS 可以按以下步骤使用仓库内的两个 Compose 文件。请在项目目录操作，确保 Docker 使用的系统账号有此私有包的读取权限。首次登录可使用具有 `read:packages` 权限的令牌，在命令提示时输入，详见 [GitHub 容器仓库文档](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)。已登录的设备可跳过第一行。
+使用 Docker Compose v2.29.7 或更新版本，将 [docker-compose.yml](docker-compose.yml) 和 [compose.ghcr.yaml](compose.ghcr.yaml) 放在同一项目目录，在该目录执行以下命令。已有 Compose 实例请沿用原目录，保留原端口和数据挂载设置。
 
 ```sh
-docker login ghcr.io -u 你的GitHub用户名
 docker compose -f docker-compose.yml -f compose.ghcr.yaml pull gaoliu
 ```
 
-拉取只下载镜像。已有实例请先保存远程标签页里的修改，按下文备份数据，再切换运行版本。两个配置文件应放在原来的项目目录中，沿用原端口和 `./data`。以后执行更新也要带上两个 `-f` 参数，单独使用 `docker-compose.yml` 会走本地构建配置。
+拉取只下载镜像。已有实例请先保存远程标签页里的修改，按下文备份数据，再切换运行版本。以后执行更新也要带上两个 `-f` 参数，单独使用 `docker-compose.yml` 会走本地构建配置。
 
 ```sh
 docker compose -f docker-compose.yml -f compose.ghcr.yaml up -d --no-build --pull never gaoliu
 ```
 
-指定版本时，在拉取和启动前执行例如 `export GAOLIU_TAG=2.5.1`，恢复跟随最新版本时执行 `unset GAOLIU_TAG`。只有全新数据目录才需要执行上面的管理员初始化步骤。
+首次安装再执行 `docker exec gaoliu node auth-cli.js init` 创建初始化码。若要指定版本，可在拉取和启动前执行 `export GAOLIU_TAG=2.7.1`，恢复使用 `latest` 时执行 `unset GAOLIU_TAG`。
+
+### 从源码首次安装
+
+准备好 Git、Docker 和 Docker Compose v2。首次构建需要联网获取基础镜像、Chromium 和中文字体。
+
+```sh
+git clone https://github.com/hongjiahao371-pixel/gaoliu-workbench.git &&
+cd gaoliu-workbench &&
+docker compose up -d --build &&
+docker compose exec -T gaoliu node auth-cli.js init
+```
+
+## 镜像发布与离线部署
+
+[发布工作流](.github/workflows/ghcr.yml) 仅在原仓库 `hongjiahao371-pixel/gaoliu-workbench` 的 `main` 分支推送或手动运行时构建镜像。它先在隔离容器运行 Node 回归、首次登录、远程桌面和模拟存稿测试，再用 GitHub Actions 自带的令牌发布。更新版本标签和 `latest` 前会匿名拉取镜像摘要。发布后会在独立机器上匿名拉取并核对全部三个标签，复测空白容器，再按上面的 Compose 命令启动并检查登录页、数据挂载和访问控制。工作流不会登录 NAS，也不会重启运行中的服务。
+
+每次发布写入 `sha-<提交号前12位>`、应用版本号和 `latest` 三个标签。同一应用版本再次发布会更新版本标签。回退时可指定上一次成功构建的提交标签，精确的镜像摘要见各次工作流的运行摘要。
 
 ### NAS 下载中断时离线导入
 
-如果 NAS 直连 GHCR 多次出现 `unexpected EOF`，可在 `main` 最新一次发布成功后，从 [手动导出 NAS 离线镜像](https://github.com/hongjiahao371-pixel/gaoliu-workbench/actions/workflows/offline-image.yml) 页面选择 Run workflow。导出任务会核对已发布镜像的来源和提交，不重新构建。私有仓库中的 `gaoliu-linux-amd64` 下载包保留一天。下载并解压到 NAS 的独立目录，在该目录运行以下命令。
+如果 NAS 直连 GHCR 多次出现 `unexpected EOF`，有仓库写入权限的维护者可在 `main` 最新一次发布成功后，从 [手动导出 NAS 离线镜像](https://github.com/hongjiahao371-pixel/gaoliu-workbench/actions/workflows/offline-image.yml) 页面选择 Run workflow。导出任务会核对已发布镜像的来源和提交，不重新构建。登录 GitHub 即可在该次运行页面下载保留一天的 `gaoliu-linux-amd64`。解压到 NAS 的独立目录，在该目录运行以下命令。
 
 ```sh
 sha256sum -c SHA256SUMS &&
@@ -52,7 +73,7 @@ docker load -i gaoliu.tar.gz &&
 test "$(docker image inspect ghcr.io/hongjiahao371-pixel/gaoliu-workbench:latest --format '{{.Id}}')" = "$(cut -d ' ' -f 1 image-id.txt)"
 ```
 
-校验通过后，回到原项目目录。如需切换版本，请先保存和备份，再使用上面的两个 Compose 文件执行带 `--no-build --pull never` 的启动命令。导入只更新本机镜像，运行中的容器保持原样。镜像含有私有代码，传输完成后请妥善保管或删除离线包。
+导入只更新本机镜像，运行中的容器保持原样。校验通过后，回到原项目目录，保存和备份。导出包使用 `latest` 标签，请先执行 `unset GAOLIU_TAG`，再使用上面的两个 Compose 文件执行带 `--no-build --pull never` 的启动命令。
 
 ## 工作台的暂存与恢复
 
@@ -103,8 +124,9 @@ test "$(docker image inspect ghcr.io/hongjiahao371-pixel/gaoliu-workbench:latest
 - `./data/` 挂载到容器的 `/app/data`，包含稿件、素材、管理员资料、平台登录状态和可选的模型密钥。请限制访问权限，备份也要妥善保管。JSON 导出只适合迁移业务数据，无法恢复完整浏览器和管理员状态。
 - 编辑时的临时副本保存在当前浏览器中。关闭标签、切换设备、清理浏览器数据或退出前，请把重要改动保存到稿件库。
 - AI 排版为可选功能。使用时，相关内容会发送到你配置的模型服务。
-- 升级前先保存远程浏览器里的手动改动。执行 `docker compose stop`，将整个 `data/` 目录备份到仓库外，并记录当前提交。使用源码构建的实例可执行 `git pull --ff-only` 和 `docker compose up -d --build`。重建容器会关闭远程浏览器标签页。
-- 忘记管理员密码时，持有服务器终端权限的人可执行 `docker compose exec -T gaoliu node auth-cli.js reset --confirm`。**这会重置管理员并撤销所有工作台设备的登录**，同时输出新的初始化码。稿件、素材和平台浏览器配置保留。日常升级无需重置。
+- 重建容器会关闭远程浏览器标签页。升级前先保存手动改动，记录当前镜像摘要或源码提交，执行 `docker stop gaoliu` 后将整个 `data/` 目录备份到项目外。切勿让两个容器同时读写同一数据目录。
+- 用 `docker run` 安装的实例可先拉取新镜像，停机备份后将旧容器改名保留，在原目录仅重新执行上面的 `docker run` 命令，沿用原挂载和端口，跳过建目录和初始化。使用 Compose 的实例请按上文拉取并启动。使用源码构建的实例可执行 `git pull --ff-only` 和 `docker compose up -d --build`。
+- 忘记管理员密码时，持有服务器终端权限的人可执行 `docker exec gaoliu node auth-cli.js reset --confirm`。**这会重置管理员并撤销所有工作台设备的登录**，同时输出新的初始化码。稿件、素材和平台浏览器配置保留。日常升级无需重置。
 
 ## 本地开发与测试
 
