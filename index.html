@@ -805,7 +805,7 @@
   .wb-col{container-type:inline-size}
   .wb-head{flex-wrap:wrap}
   .wb-head h3,.wb-head .pill{white-space:nowrap}
-  .wb-head .row:has(#wbFromDoc){flex:1 1 250px;justify-content:flex-end}
+  .wb-head .row:has(#wbFromDoc:not(.hidden)){flex:1 1 250px;justify-content:flex-end}
   #wbFromDoc{flex:1 1 90px;min-width:85px;max-width:168px}
   .wb-import-row,.short-title-row{flex-wrap:wrap}
   .wb-import-row .inp{flex:1 1 142px}
@@ -830,7 +830,7 @@
     .cover-bar #wbCoverPreview:has(img){flex-basis:185px}
   }
   @container (max-width:410px){
-    .wb-head:has(#wbFromDoc) .row{flex-basis:100%;justify-content:flex-start}
+    .wb-head:has(#wbFromDoc:not(.hidden)) .row{flex-basis:100%;justify-content:flex-start}
     .wb-import-row .inp{flex-basis:calc(100% - 65px)}
     .wb-import-row .btn:not(#btnWbImport){flex:auto}
     .wb-head h3{font-size:13px}
@@ -1050,6 +1050,23 @@
   .receipt details,.receipt .summary{font-size:12px;color:var(--sub);line-height:1.6;margin-top:6px;overflow-wrap:anywhere}
   .receipt summary, .ledger-note summary{cursor:pointer;color:var(--mute);font-size:11.5px}
   .receipt-banner{background:var(--soft);color:var(--primary);font-size:12px;line-height:1.65;padding:11px 14px;margin-bottom:4px;border-radius:9px}
+  #pushResultModal .mbox{max-width:704px}
+  #pushResultModal .mhead h3{white-space:normal}
+  #pushResultModal .mfoot{flex-wrap:wrap}
+  #pushResultBody .receipt{align-items:center;padding:13px 2px}
+  #pushResultBody .receipt[data-state="queued"] .picon{filter:grayscale(.6);opacity:.75}
+  #pushResultBody .prog-wrap{height:5px;margin:10px 0 12px}
+  .push-meta{display:flex;gap:8px;align-items:center;justify-content:space-between;font-size:12px;color:var(--sub)}
+  .push-meta b{color:var(--ink);font-weight:600}
+  .push-time{font-size:11.5px;color:var(--mute);font-variant-numeric:tabular-nums;white-space:nowrap}
+  .receipt[data-state="running"] .summary{color:var(--primary);font-weight:600}
+  .receipt .step-meter{display:block;width:100%;height:5px;margin:9px 0 4px;border-radius:5px;background:var(--line2);overflow:hidden}
+  .step-meter i{display:block;height:100%;background:var(--primary);border-radius:5px}
+  .receipt .push-help,.ledger-note .push-help{display:block;color:var(--ink);font-size:12px;margin-top:4px;line-height:1.65}
+  .receipt .push-help.slow,.receipt-banner.slow{color:var(--warn)}
+  #statusTask{min-width:0;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+  #statusTask button{color:var(--primary);border:0;padding:0;background:none;font:inherit;font-weight:600;cursor:pointer}
+  @media(max-width:680px){#pushResultModal .mfoot>span{display:none}#pushResultModal .mfoot{justify-content:flex-end}.receipt .pill{white-space:normal}}
   .ledger-filters{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0 0 16px}
   .ledger-filters .btn{font-size:12px;padding:7px 11px}
   .ledger-title b,.ledger-title small,.ledger-note{display:block;overflow-wrap:anywhere}
@@ -1178,7 +1195,7 @@
         <span class="ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1Z"/></svg></span>
         账号与设置
       </div>
-      <div class="ver"><span>v2.7.2 · NAS 工作台</span></div>
+      <div class="ver"><span>v2.7.3 · NAS 工作台</span></div>
     </div>
   </aside>
   <div class="main">
@@ -1292,10 +1309,10 @@
 </div>
 <!-- 推送结果明细弹窗 -->
 <div class="modal hidden" id="pushResultModal" role="dialog" aria-label="推送结果明细">
-  <div class="mbox" style="max-width:680px">
-    <div class="mhead"><h3 id="pushResultTitle">推送结果明细</h3><button class="btn ghost" data-act="pushres-close">关闭</button></div>
+  <div class="mbox">
+    <div class="mhead"><h3 id="pushResultTitle" aria-live="polite">推送结果明细</h3><button class="btn ghost" data-act="pushres-close">关闭</button></div>
     <div class="mbody" id="pushResultBody"></div>
-    <div class="mfoot"><span style="font-size:11px;color:var(--mute)">可在「分发台账」继续处理</span><div class="row" style="gap:6px"><button class="btn sm" data-act="pushres-dispatch">打开分发台账</button><button class="btn sm primary" data-act="pushres-close">知道了</button></div></div>
+    <div class="mfoot"><span id="pushFoot" style="font-size:11px;color:var(--mute)"></span><div class="row" style="gap:6px"><button class="btn sm" data-act="pushres-dispatch">打开分发台账</button><button class="btn sm primary" id="pushMinimize" data-act="pushres-close">完成</button></div></div>
   </div>
 </div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
@@ -2387,6 +2404,34 @@ function download(name,content,type){var b=new Blob([content],{type:type||'text/
 
 /* ================= 状态轮询 ================= */
 var acctSig='',taskSig='',tabSig='';
+// 只接受当前台账版本的增量，保留与服务端相同的顺序。旧服务仍返回完整台账。
+function applyLedgerResponse(data){
+  if(!data||!data.ok||!data.tasksRevision)return false;
+  if(Array.isArray(data.tasks))state.tasks=data.tasks;
+  else if(data.since===tasksRevision&&Array.isArray(data.changedTasks)){
+    var ids=new Set(data.changedTasks.map(function(t){return t.id;}));
+    if(ids.size)state.tasks=data.changedTasks.concat(state.tasks.filter(function(t){return !ids.has(t.id);}));
+  }else return false;
+  tasksRevision=data.tasksRevision;
+  return true;
+}
+function receiveJob(job,time){
+  if(!job)return null;
+  if(time)job.clockOffset=time-Date.now();
+  return job;
+}
+function accountSnapshot(data){
+  var snapshot=data.accounts||{};
+  if(Array.isArray(data.verifiedKeys)||data.states){
+    Object.keys(snapshot).forEach(function(k){
+      var acc=snapshot[k];
+      if(!acc||acc.demo||!(acc.account||acc.loggedIn))return;
+      var verified=data.states?data.states[k]?.status==='logged_in':data.verifiedKeys.includes(k);
+      if(!verified)snapshot[k]=Object.assign({},acc,{unverified:true});
+    });
+  }
+  return snapshot;
+}
 // 慢响应时跳过本轮定时刷新，避免每隔 6 秒就让上一轮失效。操作后的主动刷新仍优先。
 var pollRequest=null;
 function pollOnTimer(){if(!pollRequest)return poll();}
@@ -2411,15 +2456,20 @@ async function readStatus(request){
     conn={offline:true};paintConn();
     return;
   }
-  var needTasks=!tasksRevision||tasksRevision!==s.tasksRevision;
-  var responses=await Promise.all([api('/api/accounts',opt),needTasks?api('/api/tasks',opt):null]);
+  var needTasks=(!tasksRevision||tasksRevision!==s.tasksRevision)&&!(s.activeJob&&isPushing&&view!=='dispatch');
+  var ledgerURL='/api/tasks'+(s.incrementalTasks&&oldRevision?'?since='+encodeURIComponent(oldRevision):'');
+  var responses=await Promise.all([api('/api/accounts',opt),needTasks?api(ledgerURL,opt):null]);
   if(stale())return;
   if(!isPushing&&oldJob===lastPushJob){
-    if(s.activeJob)lastPushJob=s.activeJob;
+    if(s.activeJob)lastPushJob=receiveJob(s.activeJob,s.serverTime);
     else if(lastPushJob&&lastPushJob.status==='running'){
-      var progress=await api('/api/push-progress?jobId='+encodeURIComponent(lastPushJob.id),opt);
+      var progress=await api('/api/push-progress?jobId='+encodeURIComponent(lastPushJob.id)+(s.incrementalTasks?'&summary=1':''),opt);
       if(stale()||isPushing||oldJob!==lastPushJob)return;
-      lastPushJob=progress.ok?progress.job:null;
+      if(progress.ok)lastPushJob=receiveJob(progress.job,progress.serverTime);
+      else if(progress.httpStatus===404){
+        lastPushJob=null;
+        toast('本批进度已失效，请在分发台账和平台草稿箱核对，避免重复提交');
+      }else lastPushJob.disconnected=true;
     }
     if(!$('pushResultModal').classList.contains('hidden')){
       if(lastPushJob){if(lastPushJob.status==='running'||$('pushResultBody').dataset.running==='true')renderPushProgressModal(lastPushJob,false);}
@@ -2428,11 +2478,9 @@ async function readStatus(request){
   }
   conn=s;
   var a=responses[0],t=responses[1];
-  if(a.ok&&accounts===oldAccounts)accounts=a.accounts||{};
+  if(a.ok&&accounts===oldAccounts)accounts=accountSnapshot(a);
   // 手动标记、清空台账和推送回执均可能先于慢请求返回，部分操作只替换列表。
-  if(t&&t.ok&&Array.isArray(t.tasks)&&state.tasks===oldTasks&&tasksRevision===oldRevision){
-    state.tasks=t.tasks;tasksRevision=t.tasksRevision;
-  }
+  if(t&&state.tasks===oldTasks&&tasksRevision===oldRevision)applyLedgerResponse(t);
   paintConn();
   var as=JSON.stringify(accounts,function(k,v){return k==='syncedAt'?undefined:v;});
   var ts=tasksRevision,tbs=(conn.platformTabs||[]).join(',');
@@ -2442,7 +2490,9 @@ async function readStatus(request){
   else if(view==='workbench'&&accountsChanged)paintWorkbenchSites();
 }
 function isDemoAcc(a){return !!(a&&(a.demo||/\/__demo/.test(String(a.url||''))));}
-function realAccounts(){return Object.keys(accounts).filter(function(k){return accounts[k]&&(accounts[k].account||accounts[k].loggedIn)&&!isDemoAcc(accounts[k]);});}
+function recognizedAccount(a){return !!(a&&!a.unverified&&!isDemoAcc(a)&&(a.account||a.loggedIn));}
+function realAccounts(){return Object.keys(accounts).filter(function(k){return recognizedAccount(accounts[k]);});}
+function cachedAccountLabel(a){return '待核对'+(a.account?' · 上次为'+a.account:'');}
 function demoAccounts(){return Object.keys(accounts).filter(function(k){return accounts[k]&&isDemoAcc(accounts[k]);});}
 function paintConn(){
   if(view==='workbench'){paintDraftInbox();if(!isPushing)updatePushButtons();}
@@ -2466,13 +2516,19 @@ function paintConn(){
     $('navBadgeTasks').classList.toggle('hidden',!n);
   }
   var stEl=$('statusTask');
+  var link='',detail=taskSummary;
   if(lastPushJob&&lastPushJob.status==='running'){
-    stEl.innerHTML='<a data-act="pushres-reopen" style="color:var(--primary);font-weight:600">正在推送 ('+lastPushJob.done+'/'+lastPushJob.total+') · 查看进度</a>';
-  }else if(lastPushJob&&lastPushJob.status==='done'){
-    stEl.innerHTML=taskSummary+' · <a data-act="pushres-reopen" style="color:var(--primary)">查看上次推送结果</a>';
-  }else{
-    stEl.textContent=(conn.busy?'浏览端处理中 · ':'')+taskSummary;
+    var current=(lastPushJob.items||[]).find(function(it){return it.state==='running';});
+    link='查看进度 '+lastPushJob.done+'/'+lastPushJob.total;
+    detail=lastPushJob.disconnected?'进度连接中断，请勿重复提交':current?pBy(current.platform).name+' · '+current.step:'正在排队';
+  }else if(lastPushJob)link='查看上次推送结果';
+  else if(conn.busy)detail='浏览端处理中 · '+detail;
+  if(stEl.dataset.link!==link){
+    stEl.innerHTML=link?'<button type="button" data-act="pushres-reopen">'+esc(link)+'</button> · <span></span>':'';
+    stEl.dataset.link=link;
   }
+  var labelEl=link?stEl.querySelector('span'):stEl;
+  if(labelEl.textContent!==detail)labelEl.textContent=detail;
 }
 
 /* ================= 三栏式发布工作台 ================= */
@@ -2533,6 +2589,7 @@ function syncPreviewToDraft(forceRepaint){
   if(res.title!==null&&res.title!==wbDraft.title){
     wbDraft.title=res.title;
     var ti=$('wbTitle');if(ti&&ti.value!==res.title)ti.value=res.title;
+    paintShortTitle();
     changed=true;
   }
   if(res.markdown!==wbDraft.raw){
@@ -2710,14 +2767,17 @@ function updatePushButtons(){
     if(control)control.disabled=!!wbDraft.coverPending;
   });
   var ks=selectedOrderedKeys(wbSelected),summary=deliverySummary(ks);
-  var btn=$('btnWbPush');
+  var btn=$('btnWbPush'),processing=isPushing||conn.busy||lastPushJob?.status==='running';
   if(btn){
-    btn.disabled=!!(wbDraft.coverPending||isPushing||conn.busy||!ks.length);
-    btn.textContent=wbDraft.coverPending?(pendingCover?'上传封面中…':'请检查封面'):(isPushing||conn.busy)?'正在处理…':summary.label;
+    btn.disabled=!!(wbDraft.coverPending||processing||!ks.length);
+    btn.textContent=wbDraft.coverPending?(pendingCover?'上传封面中…':'请检查封面'):processing?'正在处理…':summary.label;
     $('wbDeliveryNote').textContent=summary.note;
     updateDraftHint();
   }
-  if($('wbPublish'))$('wbPublish').classList.toggle('hidden',!ks.some(pubReady));
+  if($('wbPublish')){
+    $('wbPublish').classList.toggle('hidden',!ks.some(pubReady));
+    $('wbPublish').disabled=!!(wbDraft.coverPending||processing);
+  }
   if($('allDraft'))$('allDraft').disabled=!ks.some(function(k){return pBy(k).kind==='article'&&deliveryFor(k)!=='draft';})||isPushing;
 }
 function paintDraftInbox(){
@@ -2728,8 +2788,8 @@ function paintDraftInbox(){
   button.querySelector('small').textContent=unknown?unknown+' 篇需核对保存结果':'打开平台草稿，核对后手动发布';
 }
 function platformRow(p,opened){
-  var a=accounts[p.key],logged=!!(a&&!isDemoAcc(a)&&(a.account||a.loggedIn));
-  var stText=logged?(a.account||'已登录'):a?.loginExpired?'登录超时，请扫码':opened.includes(p.key)?'待登录':'未登录';
+  var a=accounts[p.key],logged=recognizedAccount(a);
+  var stText=logged?(a.account||'已登录'):a?.unverified?cachedAccountLabel(a):a?.loginExpired?'登录超时，请扫码':opened.includes(p.key)?'待登录':'未登录';
   var fmt=p.format==='rich'?'富文本':p.format==='markdown'?'Markdown':'纯文本';
   var checked=!!wbSelected[p.key];
   return '<div class="scard '+(checked?'on':'')+'" draggable="true" data-wb-site="'+p.key+'" title="'+esc(p.name+' · '+fmt+(p.capabilityHint?' · '+p.capabilityHint:''))+'">'+
@@ -2821,7 +2881,7 @@ function viewWorkbench(){
     return '<button class="tchip '+(curTheme===k?'on':'')+'" data-act="wb-theme" data-k="'+k+'"><i style="background:'+t.accent+'"></i>'+esc(t.name)+editBtn+'</button>';
   }).join('')+'<button id="wbPasteStyle" class="tchip tchip-add'+(pastedStyle?'':' hidden')+'" data-act="wb-pasted-style" title="从刚粘贴的文章中提取主题并预览，保存后应用">提取粘贴样式</button>'+
     '<button class="tchip tchip-add" data-act="wb-style-clone" title="粘贴公众号链接或富文本，一键复刻别人的排版风格">+ 复刻风格</button>';
-  var docOpts=state.docs.length?'<select class="inp" id="wbFromDoc" style="width:168px;padding:4px 7px;font-size:11.5px"><option value="">稿件库 ('+state.docs.length+' 篇)…</option>'+state.docs.map(function(d){return '<option value="'+d.id+'" '+(wbDraft.docId===d.id?'selected':'')+'>'+esc(d.title||'未命名稿件')+'</option>';}).join('')+'</select>':'';
+  var docOpts='<select class="inp hidden" id="wbFromDoc" style="width:168px;padding:4px 7px;font-size:11.5px"></select>';
   var coverHtml=coverMarkup();
   return '<div class="wb">'+
     /* 左栏：分发站点 */
@@ -2846,7 +2906,7 @@ function viewWorkbench(){
 
     /* 中栏：文章内容 */
     '<section class="wb-col">'+
-      '<div class="wb-head"><h3>文章内容'+(wbDraft.docId?' <span class="pill ok" style="font-weight:500;margin-left:4px">已关联原稿</span>':'')+'</h3><div class="row" style="gap:5px">'+docOpts+'<button class="btn sm" data-act="wb-upload-doc">上传 .md/.docx</button><input type="file" id="wbDocFile" accept=".md,.markdown,.txt,.docx" class="hidden"><button class="btn sm" data-act="wb-demo">示例稿</button></div></div>'+
+      '<div class="wb-head"><h3>文章内容 <span id="wbDocLinked" class="pill ok hidden" style="font-weight:500;margin-left:4px">已关联原稿</span></h3><div class="row" style="gap:5px">'+docOpts+'<button class="btn sm" data-act="wb-upload-doc">上传 .md/.docx</button><input type="file" id="wbDocFile" accept=".md,.markdown,.txt,.docx" class="hidden"><button class="btn sm" data-act="wb-demo">示例稿</button></div></div>'+
       '<div class="wb-scroll" style="display:flex;flex-direction:column">'+
         '<div class="wb-import-row">'+
           '<input class="inp" id="wbImportUrl" placeholder="粘贴公众号文章链接（mp.weixin.qq.com/s/...）或网页 URL" value="'+esc(wbDraft.importUrl||'')+'">'+
@@ -2868,13 +2928,6 @@ function viewWorkbench(){
         '</div>'+
         '<input class="inp wb-title-inp" id="wbTitle" placeholder="输入文章标题…" value="'+esc(wbDraft.title||'')+'">'+
         (function(){
-          var tLen=(wbDraft.title||'').trim().length;
-          var curSt=(wbDraft.shortTitle||'').trim();
-          var autoSt=tLen>30&&FMT.fitTitleLimit?FMT.fitTitleLimit(wbDraft.title,30):'';
-          var effSt=curSt||autoSt;
-          if(tLen<=30&&!curSt&&!wbShortCands.length)return '';
-          var stLen=effSt.length;
-          var over=stLen>30;
           var candsHtml=wbShortCands.length?(
             '<div class="short-title-cands"><div class="ai-titles-head"><span>✨ ≤30字短标题候选（头条/什么值得买/小黑盒专用 · 点击采用）</span><button class="btn sm ghost" data-act="wb-short-clear" style="padding:1px 6px;font-size:10.5px">收起 ×</button></div>'+
             wbShortCands.map(function(it,idx){
@@ -2883,10 +2936,10 @@ function viewWorkbench(){
               return '<div class="ai-title-opt" data-act="wb-short-pick" data-i="'+idx+'"><span class="st">'+esc(st)+' · '+tt.length+'字</span><span>'+esc(tt)+'</span></div>';
             }).join('')+'</div>'
           ):'';
-          return '<div class="short-title-row" title="头条号、什么值得买、小黑盒等平台标题上限为 30 字；留空将自动使用智能浓缩结果，也可直接修改">'+
+          return '<div class="short-title-row hidden" title="头条号、什么值得买、小黑盒等平台标题上限为 30 字；留空将自动使用智能浓缩结果，也可直接修改">'+
             '<span class="st-lbl">短标题 <span style="color:var(--mute);font-weight:400">(头条/值得买/小黑盒)</span></span>'+
-            '<input class="inp" id="wbShortTitle" placeholder="'+esc(autoSt||'留空自动浓缩到 ≤30 字')+'" value="'+esc(curSt)+'">'+
-            '<span class="st-cnt'+(over?' over':'')+'" id="wbShortCnt">'+stLen+'/30</span>'+
+            '<input class="inp" id="wbShortTitle" value="'+esc(wbDraft.shortTitle||'')+'">'+
+            '<span class="st-cnt" id="wbShortCnt"></span>'+
             '<button class="btn sm" id="btnWbShorten" data-act="wb-shorten-title"'+(wbShortLoading?' disabled':'')+'>'+(wbShortLoading?'生成中…':'✨ 智能缩句')+'</button>'+
           '</div>'+candsHtml;
         })()+
@@ -2916,8 +2969,8 @@ function viewWorkbench(){
         '<div id="wbDraftHint" hidden style="font-size:12px;color:var(--warn);margin-bottom:6px"></div>'+
         '<div class="delivery-meta"><span id="wbStats">0 字</span><span id="wbDeliveryNote"></span></div>'+
         '<div class="row">'+
-          '<button class="btn sm" data-act="wb-save-doc">'+(wbDraft.docId?'更新原稿':'保存到稿件库')+'</button>'+
-          (wbDraft.docId?'<button class="btn sm" data-act="wb-save-doc-new">另存新稿</button>':'')+
+          '<button class="btn sm" data-act="wb-save-doc">保存到稿件库</button>'+
+          '<button class="btn sm hidden" data-act="wb-save-doc-new">另存新稿</button>'+
           '<button class="btn sm" data-act="wb-compare">逐平台微调</button>'+
           '<button class="btn primary sm" id="btnWbPush" data-act="wb-push-now">推送</button>'+
           '<button class="btn danger sm hidden" id="wbPublish" data-act="wb-publish-now">发布已就绪平台</button>'+
@@ -2962,7 +3015,45 @@ function viewWorkbench(){
   '</div>';
 }
 
+// 展开短标题和更新保存回执时保持输入框、选区、预览及中文输入法的组合状态。
+function paintShortTitle(){
+  var input=$('wbShortTitle'),cnt=$('wbShortCnt');if(!input||!cnt)return;
+  var title=(wbDraft.title||'').trim(),short=input.value.trim();
+  var suggested=title.length>30&&FMT.fitTitleLimit?FMT.fitTitleLimit(title,30):'';
+  input.closest('.short-title-row').classList.toggle('hidden',title.length<=30&&!short&&!wbShortCands.length&&document.activeElement!==input);
+  input.placeholder=suggested||'留空自动浓缩到 ≤30 字';
+  var len=(short||suggested).length;
+  cnt.textContent=len+'/30';cnt.classList.toggle('over',len>30);
+}
+function paintWorkbenchDocument(){
+  var sel=$('wbFromDoc');if(!sel)return;
+  var linked=!!wbDraft.docId;
+  sel.classList.toggle('hidden',!state.docs.length);
+  sel.innerHTML='<option value="">稿件库 ('+state.docs.length+' 篇)…</option>'+state.docs.map(function(d){
+    return '<option value="'+esc(d.id)+'">'+esc(d.title||'未命名稿件')+'</option>';
+  }).join('');
+  sel.value=wbDraft.docId||'';
+  $('wbDocLinked').classList.toggle('hidden',!linked);
+  document.querySelector('[data-act="wb-save-doc"]').textContent=linked?'更新原稿':'保存到稿件库';
+  document.querySelector('[data-act="wb-save-doc-new"]').classList.toggle('hidden',!linked);
+}
+async function saveWorkbenchDocument(message){
+  var owner=wbDraft,id=owner.docId;
+  // 未填写标题时，保存动作会补上默认标题。只在请求前更新表单。
+  if($('wbTitle').value!==owner.title){
+    $('wbTitle').value=owner.title;
+    paintShortTitle();paintWbPreview();
+  }
+  persistDraft();
+  if(!await save()||exitingAccount||wbDraft!==owner||wbDraft.docId!==id)return;
+  paintConn();
+  if(view!=='workbench')return;
+  paintWorkbenchDocument();
+  toast(previewDirty||draftChanged()?'已保存提交时的版本，之后的修改请再次保存':message);
+}
 function bindWorkbenchInputs(){
+  paintWorkbenchDocument();
+  paintShortTitle();
   paintWorkbenchSites();
   paintWbPreview();
   paintWbStats();
@@ -2970,32 +3061,14 @@ function bindWorkbenchInputs(){
   Object.keys(map).forEach(function(id){
     var el=$(id);if(!el)return;
     el.oninput=function(){
-      var prevLen=(wbDraft.title||'').trim().length;
       if(id==='wbTitle'){
         var normalized=FMT.splitArticleTitle(wbDraft.raw,{title:wbDraft.title});
         if(normalized.raw!==wbDraft.raw){wbDraft.raw=normalized.raw;$('wbRaw').value=normalized.raw;}
       }
       wbDraft[map[id]]=this.value;
       saveWbDraft();
-      if(id==='wbTitle'){
-        var nowLen=this.value.trim().length;
-        // 跨越 30 字阈值时重绘以展开/收起短标题栏；未跨越则实时刷新占位建议
-        if((prevLen<=30&&nowLen>30)||(prevLen>30&&nowLen<=30&&!(wbDraft.shortTitle||'').trim())){
-          render();
-          var t2=$('wbTitle');if(t2){t2.focus();try{t2.setSelectionRange(t2.value.length,t2.value.length);}catch(e){}}
-          return;
-        }
-        var stEl=$('wbShortTitle'), cntEl=$('wbShortCnt');
-        if(stEl&&nowLen>30){
-          var sug=FMT.fitTitleLimit?FMT.fitTitleLimit(this.value,30):'';
-          stEl.placeholder=sug||'留空自动浓缩到 ≤30 字';
-          if(cntEl&&!stEl.value.trim()){cntEl.textContent=sug.length+'/30';cntEl.classList.toggle('over',sug.length>30);}
-        }
-      }else if(id==='wbShortTitle'){
-        var cntEl2=$('wbShortCnt');
-        var eff=this.value.trim()||(FMT.fitTitleLimit?FMT.fitTitleLimit(wbDraft.title,30):'');
-        if(cntEl2){cntEl2.textContent=eff.length+'/30';cntEl2.classList.toggle('over',eff.length>30);}
-      }
+      if(id==='wbTitle'||id==='wbShortTitle')paintShortTitle();
+      if(id==='wbShortTitle'||id==='wbTags'||id==='wbImportUrl')return;
       clearTimeout(previewTimer);
       previewTimer=setTimeout(function(){paintWbPreview();paintWbStats();},110);
     };
@@ -3051,10 +3124,9 @@ function bindWorkbenchInputs(){
         useFirstImage(staged.coverUrl,staged.coverFile);
         var piece=whole?FMT.splitArticleTitle(md,{title:wbDraft.title}):{raw:md};
         if(whole)rememberPastedStyle(html);
-        if(whole&&piece.title){wbDraft.title=piece.title;$('wbTitle').value=piece.title;}
+        if(whole&&piece.title){wbDraft.title=piece.title;$('wbTitle').value=piece.title;paintShortTitle();}
         rawEl.setRangeText(piece.raw,from,to,'end');
         rawEl.dispatchEvent(new Event('input',{bubbles:true}));
-        if(whole&&piece.title&&piece.title.length>30)render();
         return;
       }
       var items=(ev.clipboardData&&ev.clipboardData.items)||[];
@@ -3124,11 +3196,13 @@ function render(){
   $('contentOuter').classList.toggle('wb-mode',view==='workbench');
   var c=$('content'),f={workbench:viewWorkbench,home:viewHome,docs:viewDocs,dispatch:viewDispatch,data:viewData,schedule:viewSchedule,topics:viewTopics,materials:viewMaterials,settings:viewSettings}[view];
   var restoreQuery=view==='dispatch'&&document.activeElement.id==='ledgerQuery'?document.activeElement.selectionStart:null;
+  var expanded=view==='dispatch'?new Set(Array.from(c.querySelectorAll('.ledger details[open]'),function(el){return el.dataset.task;})):null;
   c.innerHTML=f?f():'<div class="panel">未知视图</div>';
   if(view==='workbench')bindWorkbenchInputs();
   if(view==='dispatch'){
     $('ledgerQuery').oninput=$('ledgerPlatform').onchange=filterLedger;
     filterLedger();
+    c.querySelectorAll('.ledger details').forEach(function(el){el.open=expanded.has(el.dataset.task);});
     if(restoreQuery!=null){$('ledgerQuery').focus();$('ledgerQuery').setSelectionRange(restoreQuery,restoreQuery);}
   }
   if(view==='docs'){
@@ -3256,7 +3330,7 @@ function viewHome(){
   var realKeys=realAccounts();
   var loggedList=[], otherList=[];
   allP.forEach(function(p){
-    var a=accounts[p.key],isDemo=isDemoAcc(a),recognized=!!(a&&!isDemo&&(a.account||a.loggedIn));
+    var recognized=recognizedAccount(accounts[p.key]);
     if(homeFilter==='article'&&p.kind!=='article')return;
     if(homeFilter==='dynamic'&&p.kind!=='dynamic')return;
     if(recognized)loggedList.push(p);
@@ -3356,10 +3430,10 @@ function viewHome(){
 
   var otherCards=otherList.map(function(p){
     var a=accounts[p.key],isDemo=isDemoAcc(a),open=opened.indexOf(p.key)>=0;
-    var stTxt=isDemo?'自检演示':a?.loginExpired?'登录超时 · 请重新扫码':open?'页面已打开 · 待登录':'未登录 · 点击接入';
+    var stTxt=isDemo?'自检演示':a?.unverified?cachedAccountLabel(a):a?.loginExpired?'登录超时 · 请重新扫码':open?'页面已打开 · 待登录':'未登录 · 点击接入';
     return '<div class="ccard"><span class="picon" style="background:'+p.color+'">'+p.icon+'</span>'+
       '<div class="grow"><b>'+esc(p.name)+'</b><small>'+esc(stTxt)+(p.capabilityHint?(' · '+p.capabilityHint):'')+'</small></div>'+
-      '<button class="btn sm" data-act="open" data-k="'+p.key+'">'+(open?'去登录':'接入')+' ↗</button></div>';
+      '<button class="btn sm" data-act="open" data-k="'+p.key+'">'+(a?.unverified?'去核对':open?'去登录':'接入')+' ↗</button></div>';
   }).join('');
 
   var demoBanner=demoAccounts().length?'<div class="notice amber"><b>当前有自检演示数据。</b>带「自检演示」标签的卡片来自本机模拟页，不是真实账号。到设置页点「清除自检数据」即可清掉。</div>':'';
@@ -3464,6 +3538,8 @@ function statusPill(t){
   if(t.status==='draft_unknown')return '<span class="pill warn">草稿待核对</span>';
   if(t.status==='published')return '<span class="pill ok">已发布（读到成功提示）</span>';
   if(t.status==='publish_unknown')return '<span class="pill warn">发布结果待核对</span>';
+  if(t.status==='pending'&&t.note?.startsWith('已按要求跳过'))return '<span class="pill">已跳过</span>';
+  if(t.status==='pending'&&t.delivery==='draft'&&t.note&&!t.note.startsWith('任务已接收'))return '<span class="pill bad">存稿未完成</span>';
   if(t.status==='pending'&&t.note&&!t.note.startsWith('任务已接收'))return '<span class="pill bad">填入未完成</span>';
   if(t.status==='done')return '<span class="pill ok">已发布（手动标记）</span>';
   if(t.status==='filled')return '<span class="pill warn">已自动填入</span>';
@@ -3484,15 +3560,20 @@ function viewDispatch(){
     var p=pBy(t.platform),id=esc(t.id),saved=t.status==='draft_saved',unknown=t.status==='draft_unknown';
     var note=t.note||'暂无回执',title=t.title||t.docTitle||'未命名稿件';
     function action(k,label,primary){return '<button class="btn sm '+(primary?'primary':'')+'" data-act="task-'+k+'" data-id="'+id+'">'+label+'</button>';}
-    var detail=note.length>72?'<details><summary>'+esc(note.slice(0,44))+'… 展开</summary>'+esc(note)+'</details>':esc(note);
+    var batch=lastPushJob?.status==='running'&&lastPushJob.items.find(function(it){return it.id===t.id;});
+    var live=batch&&['running','queued'].includes(batch.state);
+    var detail=note.length>72?'<details data-task="'+id+'"><summary>'+esc(note.slice(0,44))+'… 展开</summary>'+esc(note)+'</details>':esc(note);
+    var help=pushHelp(t);
+    if(help)detail+='<span class="push-help">'+esc(help)+'</span>';
+    if(live)detail='<button class="btn sm" data-act="pushres-reopen">查看当前进度</button>';
     if(t.manualDraftAt)detail='手动核对于 '+fmt(t.manualDraftAt)+'<br>原回执 · '+detail;
     return '<tr data-platform="'+esc(t.platform)+'"><td style="max-width:240px"><div class="ledger-title"><b>'+esc(title)+'</b><small>'+fmt(t.createdAt)+'</small></div></td>'+
       '<td><span class="row" style="gap:6px;flex-wrap:nowrap"><span class="mini-picon" style="background:'+p.color+'">'+esc(p.icon)+'</span>'+esc(p.name)+'</span></td>'+
-      '<td>'+statusPill(t)+'</td><td><div class="ledger-note">'+detail+'</div></td><td><div class="row ledger-actions">'+
+      '<td>'+(live?'<span class="pill warn">'+(batch.state==='running'?'进行中':'排队中')+'</span>':statusPill(t))+'</td><td><div class="ledger-note">'+detail+'</div></td><td><div class="row ledger-actions">'+(live?action('copy','复制'):
       (t.delivery==='draft'&&t.status==='pending'?'':action('open',saved?draftAction(note):unknown?'去核对 ↗':'打开页面',saved||unknown))+
       (unknown&&t.delivery==='draft'?action('verify','确认已存稿'):saved&&t.manualDraftAt?action('verify','撤销核对'):'')+
       (t.status==='published'?'':action('done',t.status==='done'?'撤销标记':'标记已发'))+
-      action('copy','复制')+(t.status==='pending'||t.status==='filled'?action('retry',t.delivery==='draft'?'重试存草稿':'重新填入'):'')+
+      action('copy','复制')+(t.status==='pending'||t.status==='filled'?action('retry',t.delivery==='draft'?'重试存草稿':'重新填入'):''))+
       '</div></td></tr>';
   }).join('');
   var platforms=Array.from(new Set(state.tasks.map(function(t){return t.platform;}))).map(function(k){
@@ -3861,7 +3942,8 @@ document.addEventListener('click',async function(e){
         if(wbDraft.coverPending){toast('请先处理未完成的封面上传');return;}
         updateDocFromDraft(retryDoc);persistDraft();
       }
-      if(await save()){render();toast('已保存到 NAS');}
+      if(view==='workbench'&&retryDoc)await saveWorkbenchDocument('已保存到 NAS');
+      else if(await save()){render();toast('已保存到 NAS');}
     }
     else if(a==='toggle-ui-theme'){
       applyUiTheme(uiTheme==='dark'?'light':'dark');
@@ -4179,30 +4261,46 @@ document.addEventListener('click',async function(e){
     }
     else if(a==='clip-close'){$('clipModal').classList.add('hidden');}
     else if(a==='pushres-close'){pushModalDismissed=true;$('pushResultModal').classList.add('hidden');}
-    else if(a==='pushres-reopen'){if(lastPushJob)renderPushProgressModal(lastPushJob,true);}
+    else if(a==='pushres-reopen'){
+      if(lastPushJob){
+        $('toast').classList.remove('show');
+        renderPushProgressModal(lastPushJob,true);
+      }
+    }
+    else if(a==='push-skip'){
+      var current=lastPushJob?.items.find(function(it){return it.id===id&&it.state==='running'&&it.canSkip;});
+      if(!current||lastPushJob.status!=='running'||lastPushJob.id!==el.dataset.job)return;
+      if(!confirm('跳过'+pBy(current.platform).name+'，继续后续平台？已发出的图片请求会先完成，本站不会写入正文或存草稿。'))return;
+      el.disabled=true;
+      var skipped=await post('/api/tasks/skip',{jobId:lastPushJob.id,id:id});
+      toast(skipped.ok?'已请求跳过，正在等待当前配图传输结束':(skipped.httpStatus===409?skipped.error:'未收到跳过回执，请查看最新进度'));
+      if(!skipped.ok)el.disabled=false;
+    }
     else if(a==='pushres-dispatch'){closeModal();ledgerQuery=ledgerPlatform='';dispatchFilter='all';pushModalDismissed=true;$('pushResultModal').classList.add('hidden');view='dispatch';render();}
-    else if(a==='wb-check-accounts'){
-      toast('正在检测浏览端各平台账号状态…');
-      var chk=await post('/api/accounts/check',{});
-      if(chk&&chk.ok){
-        accounts=chk.accounts||accounts;
+    else if(a==='wb-check-accounts'||a==='vnc-sync'||a==='syncnow'){
+      toast('正在核对远程浏览器中的账号状态…');
+      var chk=await post(a==='syncnow'?'/api/syncnow':'/api/accounts/check',{});
+      toast(chk?.message||chk?.error||'本次未能核对账号，请稍后重试');
+      if(chk?.accounts){
+        accounts=accountSnapshot(chk);
+        paintConn();
+        if(view==='workbench')paintWorkbenchSites();
+        else if(view==='home'||view==='data')render();
         await poll();
-        if(view==='workbench')paintWorkbenchSites();else render();
-        toast('账号检测完成：已识别 '+realAccounts().length+' 个登录账号');
-      }else toast('检测失败：'+((chk&&chk.error)||'服务未响应'));
+      }
     }
     else if(a==='wb-save-doc'||a==='wb-save-doc-new'){
       if(!wbDraft.raw&&!wbDraft.title){toast('先写点内容再存');return;}
       var nowTs=Date.now();
       var existing=(a==='wb-save-doc'&&wbDraft.docId)?state.docs.filter(function(x){return x.id===wbDraft.docId;})[0]:null;
       if(existing){
-        updateDocFromDraft(existing);persistDraft();if(!await save())return;render();toast('已更新当前草稿');
+        updateDocFromDraft(existing);
       }else{
         var nid=uid();
         state.docs.unshift({id:nid,title:wbDraft.title||'未命名稿件',shortTitle:wbDraft.shortTitle||'',author:wbDraft.author||'',raw:wbDraft.raw||'',summary:wbDraft.summary||'',tags:wbDraft.tags||'',coverUrl:wbDraft.coverUrl||'',coverFile:wbDraft.coverFile||'',createdAt:nowTs,updatedAt:nowTs});
         wbDraft.docId=nid;wbDraft.title=state.docs[0].title;
-        persistDraft();if(!await save())return;render();toast(a==='wb-save-doc-new'?'已另存为新稿件':'已保存到稿件库');
       }
+      await saveWorkbenchDocument(existing?'已更新当前草稿':a==='wb-save-doc-new'?'已另存为新稿件':'已保存到稿件库');
     }
     else if(a==='goto-tpl'){view='settings';render();setTimeout(function(){var elT=$('secTemplates');if(elT)elT.scrollIntoView({behavior:'smooth'});},60);}
     else if(a==='save-tpl'){
@@ -4290,11 +4388,6 @@ document.addEventListener('click',async function(e){
     else if(a==='account-center'){window.openAccountCenter();}
     else if(a==='open-vnc'){openVncModal('远程浏览器（扫码 / 核对 / 校准）','当前显示的是 NAS 容器里的 Chromium，扫码登录后关掉弹窗即可自动同步。');}
     else if(a==='vnc-newtab'){window.open(vncUrlNow(),'_blank','noopener');}
-    else if(a==='vnc-sync'){
-      toast('正在同步账号状态…');
-      var vs=await post('/api/accounts/check',{});
-      if(vs&&vs.ok){accounts=vs.accounts||accounts;await poll();if(view==='workbench')paintWorkbenchSites();else render();toast('已同步：当前识别 '+realAccounts().length+' 个登录账号');}
-    }
     else if(a==='vnc-close'){
       cancelActivePick();
       $('vncModal').classList.add('hidden');
@@ -4308,7 +4401,6 @@ document.addEventListener('click',async function(e){
     else if(a==='dispatch-filter'){dispatchFilter=k;render();}
     else if(a==='data-filter'){dataPlatFilter=k;render();}
     else if(a==='reopen'){var r=await api('/api/reopen');toast(r.ok?'已在浏览端重新打开工作台':'重开失败：'+(r.error||''));}
-    else if(a==='syncnow'){await post('/api/syncnow',{});await poll();toast('已触发同步');}
     else if(a==='demo-open'){
       var dk=await api('/api/open?platform=wechat&demo=1');
       if(dk.ok&&conn&&conn.vncPort)openVncModal('自检创作页（模拟公众号）','关闭远程画面，点「模拟存稿自检」即可演练。工作台的正式推送仍会前往真实平台。');
@@ -4480,21 +4572,9 @@ document.addEventListener('click',async function(e){
     else if(a==='task-retry'){
       if(isPushing){toast('正在推送中，请稍候…');return;}
       var tr=state.tasks.filter(function(x){return x.id===id;})[0];if(!tr)return;
+      if(!['pending','filled'].includes(tr.status)){toast('任务状态已变化，请先检查分发台账');return;}
       if(!confirm(tr.delivery==='draft'?'请确认平台草稿箱内没有此稿，再重试存草稿。继续吗？':'重新填入会替换该平台编辑器当前内容，确认继续？'))return;
-      isPushing=true;
-      toast('正在重新写入 '+pBy(tr.platform).name+'，请稍候…');
-      try{
-        var rr2=await updateLedger('/api/tasks',{retryId:tr.id});
-        if(!rr2.ok)return;
-        var one=rr2.results&&rr2.results[id];
-        if(tr.delivery==='draft'){
-          var retried=rr2.tasks.find(function(x){return x.id===id;})||{};
-          toast(retried.status!=='draft_saved'?'未确认存稿，请核对台账':draftReview(retried.note)?'已存草稿，请核对'+draftReview(retried.note):
-            verifiedWechatDraft(retried)?'草稿保存成功，请手动发布':'已存草稿，请手动发布');
-        }
-        else toast(one&&one.ok?'已重新填入编辑器：'+(one.detail||''):'还没填入：'+((one&&one.reason)||'页面未打开'));
-        render();
-      }finally{isPushing=false;}
+      await pushKeys([],true,tr);
     }
     else if(a==='task-fillall'){
       if(!confirm('对全部平台生效。仅在空白编辑页补填各平台最新的待填稿，跳过草稿任务，不替换已有封面。继续吗？'))return;
@@ -5047,9 +5127,10 @@ async function makeTaskAsync(k){
   };
 }
 async function updateLedger(url,data){
-  var result=await (data.retryId?submitTasks(url,data):post(url,Object.assign({tasksRevision:tasksRevision},data)));
+  var result=await post(url,Object.assign({tasksRevision:tasksRevision},data));
   if(result.ok&&Array.isArray(result.tasks)){
-    state.tasks=result.tasks;tasksRevision=taskSig=result.tasksRevision;render();
+    state.tasks=result.tasks;tasksRevision=taskSig=result.tasksRevision;paintConn();
+    if(view==='dispatch'||view==='home')render();
   }else{
     await poll();
     toast(result.error||'未收到更新回执，请核对台账');
@@ -5069,108 +5150,190 @@ async function submitTasks(url,data){
   return post(url,Object.assign(request,{confirmedCopies:result.duplicateDrafts}));
 }
 async function pushTask(k,showDetail=true){
-  if(unsaved&&!await saveQueue){toast('请先保存推送设置');return null;}
-  if(isPushing){toast('正在推送中，请稍候…');return null;}
-  isPushing=true;
-  try{
-    toast('正在写入 '+pBy(k).name+'（含配图处理），请稍候…');
-    var t=await makeTaskAsync(k);
-    var resp=await submitTasks('/api/tasks',{tasks:[t]});
-    if(!resp.ok){await poll();toast(resp.error+'，请先核对台账');return null;}
-    state.tasks=resp.tasks;tasksRevision=resp.tasksRevision;
-    var r=resp.results&&resp.results[t.id];
-    var task=state.tasks.find(function(x){return x.id===t.id;})||t;
-    lastPushJob=showDetail?{status:'done',done:1,total:1,items:[{platform:k,id:t.id,delivery:t.delivery,
-      outcome:task.status,state:r&&r.ok?'done':'failed',detail:task.note||(r&&(r.detail||r.reason))}]}:null;
-    if(showDetail)renderPushProgressModal(lastPushJob,true);
-    await poll();if(view!=='workbench')render();
-    return state.tasks.filter(function(x){return x.id===t.id;})[0]||t;
-  }finally{isPushing=false;paintConn();}
+  var done=await pushKeys([k],showDetail);
+  return done[0]||null;
+}
+function pushDuration(start,end){
+  var secs=Math.max(0,Math.floor((end-start)/1000));
+  return (secs>=60?Math.floor(secs/60)+' 分 ':'')+secs%60+' 秒';
+}
+function pushHelp(task){
+  var reason=task.note||'';
+  if(task.status==='draft_unknown')return '平台可能已自动保存。请先按标题核对草稿箱和原编辑页，避免重复存稿。';
+  if(task.status!=='pending'||!reason||reason.startsWith('任务已接收'))return '';
+  if(reason.startsWith('已按要求跳过'))return '';
+  if(/上次分发已中断|上次写入已中断|结果未知|未收到.*回执/.test(reason))return '先核对原编辑页和草稿箱，确认没有同稿后再重试。';
+  if(/多个.*(会话|账号)/.test(reason))return '到远程浏览器确认目标账号，保存好其他页面后再关闭失效标签。';
+  if(/登录|扫码|授权|验证/.test(reason))return '在远程浏览器完成登录或验证，确认账号后只重试本站。';
+  if(/图片缺失|素材库|本地文件/.test(reason))return '检查原稿中的对应图片，补齐后重新生成本站稿件。';
+  if(/未清空|已有内容|现有内容|旧稿|非空|空白页/.test(reason))return '先保存原页面内容，打开空白编辑页再重试本站。';
+  if(/超时|CDP|连接中断|断开/.test(reason))return '检查远程浏览器是否响应。先核对原页和草稿箱，确认没有同稿再单独重试。';
+  if(/上传|配图|图片/.test(reason))return '检查图片格式和网络，确认平台没有同稿后再单独重试。';
+  return '请检查平台页面和登录状态，核对是否已写入后再处理。';
 }
 function renderPushProgressModal(job,forceOpen){
   if(!job)return;
-  var running=job.status==='running',items=job.items||[];
-  var pct=job.total?Math.round(job.done/job.total*100):0;
+  if(forceOpen)pushModalDismissed=false;
+  if(pushModalDismissed)return;
+  var wrap=$('pushResultBody'),running=job.status==='running',items=job.items||[];
+  var now=job.finishedAt||Date.now()+(job.clockOffset||0);
   var saved=items.filter(function(it){return it.outcome==='draft_saved';}).length;
   var unknown=items.filter(function(it){return it.outcome==='draft_unknown';}).length;
   var filled=items.filter(function(it){return it.outcome==='filled';}).length;
-  var hasDraft=items.some(function(it){return it.delivery==='draft';});
+  var failed=items.filter(function(it){return it.state==='failed'&&it.outcome!=='draft_unknown';}).length;
+  var skipped=items.filter(function(it){return it.state==='skipped';}).length;
+  var active=items.find(function(it){return it.state==='running';});
+  var queued=items.filter(function(it){return it.state==='queued';}).length;
+  var pct=job.total?Math.round(job.done/job.total*100):0;
   function draftTask(it){return {platform:it.platform,status:it.outcome,note:it.detail};}
-  $('pushResultTitle').textContent=running?'正在推送 · '+job.done+' / '+job.total:
+  var title=running?'正在推送 · 已处理 '+job.done+' / '+job.total:
     (job.status==='failed'?'推送中断':'推送结果')+' · '+(saved+filled)+' / '+job.total+' 个平台完成';
-  var banner=job.status==='failed'?job.error:running?'关闭窗口后会继续处理，请勿在远程浏览器中切换或编辑稿件。':
+  if($('pushResultTitle').textContent!==title)$('pushResultTitle').textContent=title;
+  var banner=job.disconnected?'暂时收不到进度，正在重新连接。任务可能仍在运行，请勿重复推送。':
+    job.status==='failed'?job.error:running?'关闭后会继续处理。各平台依次使用远程浏览器，请勿切换或编辑平台页面。':
     items.length===1&&verifiedWechatDraft(draftTask(items[0]))?'已存入微信公众号草稿箱，请在公众号后台手动发布。':
-    (hasDraft?[saved+' 个已存草稿',unknown?unknown+' 个待核对':'',filled?filled+' 个仅填入':''].filter(Boolean).join(' · ')+'。请在平台内核对并手动发布。':'仅填入编辑器，请核对后自行保存或发布。');
+    [saved?saved+' 个已存草稿':'',unknown?unknown+' 个待核对':'',filled?filled+' 个仅填入':'',failed?failed+' 个未完成':'',skipped?skipped+' 个已跳过':''].filter(Boolean).join(' · ')+
+      (unknown?'。请先核对保存结果，避免重复推送。':failed||skipped?'。请按下方提示逐站处理。':'。请在平台内核对并手动发布。');
+  var head=running?'<div class="push-meta"><b>'+esc(active?pBy(active.platform).name+' 处理中':'准备分发')+
+    (queued?' · '+queued+' 个排队':'')+'</b><span class="push-time" data-start="'+Number(job.startedAt||0)+'"></span></div>'+
+    '<div class="prog-wrap" role="progressbar" aria-label="已处理平台" aria-valuenow="'+job.done+'" aria-valuemin="0" aria-valuemax="'+job.total+'"><div class="prog-fill" style="width:'+pct+'%"></div></div>':'';
+  var ahead=0;
   var rows=items.map(function(it){
-    var p=pBy(it.platform),o=it.outcome,inProgress=it.state==='running',queued=it.state==='queued';
-    var badge=inProgress?'<span class="pill warn">进行中</span>':queued?'<span class="pill">排队中</span>':
-      o==='filled'?'<span class="pill ok">已填入编辑器</span>':o==='draft_saved'||o==='draft_unknown'?statusPill(draftTask(it)):'<span class="pill bad">未完成</span>';
-    var msg=inProgress||queued?it.step:verifiedWechatDraft(draftTask(it))?'微信配图内容及顺序已核对':(it.detail||it.step||'请到分发台账查看');
+    var p=pBy(it.platform),o=it.outcome,live=it.state==='running',waiting=it.state==='queued';
+    var badge=live?'<span class="pill warn">进行中</span>':waiting?'<span class="pill">排队中</span>':
+      it.state==='skipped'?'<span class="pill">已跳过</span>':o==='filled'?'<span class="pill ok">已填入编辑器</span>':o==='draft_saved'||o==='draft_unknown'?statusPill(draftTask(it)):'<span class="pill bad">'+(it.step==='未执行'?'未执行':'未完成')+'</span>';
+    var msg=live?it.step:waiting?(ahead?'前面还有 '+ahead+' 个平台':'等待开始'):
+      verifiedWechatDraft(draftTask(it))?'微信配图内容及顺序已核对':(it.detail||it.step||'请到分发台账查看');
+    if(live||waiting)ahead++;
+    var progress=live&&/配图\s*(\d+)\/(\d+)/.exec(msg);
+    var meter=progress&&Number(progress[2])?'<span class="step-meter"><i style="width:'+Math.min(100,100*Number(progress[1])/Number(progress[2]))+'%"></i></span>':'';
+    var help=pushHelp(draftTask(it));
+    var timing=live&&it.startedAt?'<span class="push-time" data-start="'+Number(it.startedAt)+'"></span>':
+      it.startedAt&&it.finishedAt?'<span class="push-time">用时 '+pushDuration(it.startedAt,it.finishedAt)+'</span>':'';
     var action=o==='draft_saved'?draftAction(it.detail):o==='draft_unknown'?'去核对 ↗':'查看编辑器 ↗';
-    return '<div class="receipt"><span class="picon" style="background:'+p.color+'">'+esc(p.icon)+'</span>'+
+    var open=!running&&it.id&&['draft_saved','draft_unknown','filled'].includes(o);
+    var retry=!running&&job.status==='done'&&o==='pending'&&['failed','skipped'].includes(it.state)&&it.id;
+    var canSkip=running&&live&&it.canSkip&&!it.skipRequested&&!job.disconnected;
+    var detail=!live&&!waiting&&msg.length>88?'<details data-task="'+esc(it.id)+'"><summary>查看完整回执</summary>'+esc(msg)+'</details>':'';
+    return '<div class="receipt" data-state="'+esc(it.state)+'"><span class="picon" style="background:'+p.color+'">'+esc(p.icon)+'</span>'+
       '<div class="grow"><strong>'+esc(p.name)+'</strong>'+badge+
-      '<div class="summary">'+esc(msg||'等待处理')+'</div></div>'+
-      (!running&&it.id&&['draft_saved','draft_unknown','filled'].includes(o)?'<button class="btn sm '+(o==='draft_saved'?'primary':'')+'" data-act="task-open" data-id="'+esc(it.id)+'">'+action+'</button>':'')+'</div>';
+      '<div class="summary">'+esc(detail?msg.split('；')[0]:msg)+'</div>'+meter+
+      (live?'<span class="push-help slow" data-step="'+Number(it.stepAt||0)+'"></span>':'')+
+      (it.state==='failed'&&it.lastStep?'<small class="push-time" style="white-space:normal">最后一步 · '+esc(it.lastStep)+'</small>':'')+
+      (help?'<span class="push-help">'+esc(help)+'</span>':'')+detail+'</div>'+timing+
+      (canSkip?'<button class="btn sm" data-act="push-skip" data-id="'+esc(it.id)+'" data-job="'+esc(job.id)+'">跳过本站</button>':
+       open?'<button class="btn sm '+(o==='draft_saved'?'primary':'')+'" data-act="task-open" data-id="'+esc(it.id)+'">'+action+'</button>':
+       retry?'<button class="btn sm" data-act="task-retry" data-id="'+esc(it.id)+'">仅重试本站</button>':'')+'</div>';
   }).join('');
-  $('pushResultBody').dataset.running=String(running);
-  $('pushResultBody').innerHTML=(running?'<div class="prog-wrap"><div class="prog-fill" style="width:'+pct+'%"></div></div>':'')+
-    '<div class="receipt-banner">'+esc(banner)+'</div>'+rows;
-  if(forceOpen)pushModalDismissed=false;
-  if(!pushModalDismissed)$('pushResultModal').classList.remove('hidden');
+  var body=head+'<div class="receipt-banner'+(job.disconnected?' slow':'')+'">'+esc(banner)+'</div>'+rows;
+  wrap.dataset.running=String(running);
+  if(wrap._markup!==body||forceOpen){
+    var expanded=new Set(Array.from(wrap.querySelectorAll('details[open]'),function(d){return d.dataset.task;}));
+    var scroll=forceOpen?0:wrap.scrollTop;
+    wrap.innerHTML=body;wrap._markup=body;
+    wrap.querySelectorAll('details').forEach(function(d){d.open=expanded.has(d.dataset.task);});
+    wrap.scrollTop=scroll;
+    $('pushMinimize').textContent=running?'转到后台':'完成';
+    $('pushFoot').textContent=running?'可从底部状态栏查看进度':job.startedAt&&job.finishedAt?'总用时 '+pushDuration(job.startedAt,job.finishedAt):'可在分发台账继续处理';
+  }
+  wrap.querySelectorAll('[data-start]').forEach(function(el){
+    var time=Number(el.dataset.start),s=time?'已用 '+pushDuration(time,now):'';
+    if(el.textContent!==s)el.textContent=s;
+  });
+  var slow=wrap.querySelector('[data-step]'),since=Number(slow?.dataset.step);
+  if(slow&&since&&now-since>=30000&&!job.disconnected)slow.textContent='当前步骤已有 '+pushDuration(since,now)+' 没有新进度，仍在等待响应。';
+  $('pushResultModal').classList.remove('hidden');
 }
-async function pushKeys(keys, showDetail){
+async function pushKeys(keys,showDetail,retry){
   if(unsaved&&!await saveQueue){toast('请先保存推送设置');return [];}
-  if(isPushing){toast('正在推送中，请稍候…');return [];}
-  var list=(keys||[]).filter(function(k){return !!results[k];});if(!list.length)return [];
+  if(isPushing||conn.busy||lastPushJob?.status==='running'){toast('已有任务处理中，请先查看进度');return [];}
+  var list=(keys||[]).filter(function(k){return !!results[k];});if(!retry&&!list.length)return [];
   isPushing=true;
   pushModalDismissed=false;
+  var scope=tabDraftKey;
+  function left(){return exitingAccount||scope!==tabDraftKey;}
   var btn=$('btnWbPush');
-  if(btn){btn.disabled=true;btn.textContent='推送中 (0/'+list.length+')…';}
+  if(btn){btn.disabled=true;btn.textContent='正在提交…';}
   try{
-    var tasks=[];
-    for(var i=0;i<list.length;i++)tasks.push(await makeTaskAsync(list[i]));
-    var started=await submitTasks('/api/tasks/start',{tasks:tasks});
-    if(!(started&&started.ok&&started.jobId)){
-      // 请求可能已被服务端接收，网络中断时不能再次提交。
+    var tasks=retry?[retry]:await Promise.all(list.map(makeTaskAsync));
+    if(left())return [];
+    if(retry&&!state.tasks.includes(retry)){toast('任务状态已变化，请在台账重新选择');return [];}
+    var before=tasksRevision,request=retry?{retryId:retry.id}:{tasks:tasks};
+    request.incrementalTasks=true;
+    var started=await submitTasks('/api/tasks/start',request);
+    if(left())return [];
+    if(!(started&&started.ok&&started.jobId&&started.job)){
+      // 不能因提交响应中断而重发，后续只查询已有任务。
       await poll();
       toast((started.error||'未收到推送回执')+'，请核对分发台账');
       return [];
     }
-    if(Array.isArray(started.tasks)){state.tasks=started.tasks;tasksRevision=started.tasksRevision;}
-    var job=started.job;
-    lastPushJob=job;paintConn();
+    var job=receiveJob(started.job,started.serverTime),receiptRevision=started.tasksRevision;
+    lastPushJob=job;
+    if(tasksRevision===before&&applyLedgerResponse(started)&&view==='dispatch')render();
+    paintConn();
     if(showDetail)renderPushProgressModal(job,true);
-    while(job&&job.status==='running'){
-      await new Promise(function(r){setTimeout(r,450);});
-      var pg=await api('/api/push-progress?jobId='+encodeURIComponent(started.jobId));
-      if(!(pg&&pg.ok&&pg.job)){
-        pushModalDismissed=true;$('pushResultModal').classList.add('hidden');
-        toast('进度连接中断，请到台账核对，避免重复推送');return [];
+    var misses=0;
+    while(job.status==='running'){
+      await new Promise(function(r){setTimeout(r,misses?Math.min(5000,1000*misses):800);});
+      if(left())return [];
+      var controller=new AbortController(),timer=setTimeout(function(){controller.abort();},10000);
+      var rev=tasksRevision;
+      var pg=await api('/api/push-progress?jobId='+encodeURIComponent(started.jobId)+'&since='+encodeURIComponent(rev),{signal:controller.signal});
+      clearTimeout(timer);
+      if(left())return [];
+      if(!pg.ok||!pg.job||pg.job.id!==started.jobId){
+        job.disconnected=true;
+        paintConn();
+        if(showDetail)renderPushProgressModal(job,false);
+        if(pg.httpStatus===404||++misses>=4){
+          toast('进度暂时不可用，请查看台账，避免重复提交');
+          return [];
+        }
+        continue;
       }
-      job=pg.job;
-      lastPushJob=job;paintConn();
-      var bNow=$('btnWbPush');
-      if(bNow){bNow.disabled=true;bNow.textContent='推送中 ('+job.done+'/'+job.total+')…';}
+      misses=0;
+      job=receiveJob(pg.job,pg.serverTime);
+      lastPushJob=job;
+      if(job.status!=='running'){
+        receiptRevision=pg.tasksRevision;
+        if(tasksRevision===rev)applyLedgerResponse(pg);
+      }
       if(showDetail)renderPushProgressModal(job,false);
-      if(Array.isArray(pg.tasks)){state.tasks=pg.tasks;tasksRevision=pg.tasksRevision;}
-      if(job.status==='failed'){
-        await poll();toast(job.error);return [];
-      }
+      paintConn();
+      var bNow=$('btnWbPush');
+      if(bNow){bNow.disabled=true;bNow.textContent='已处理 '+job.done+'/'+job.total;}
+      if(job.status==='failed'){toast(job.error);return [];}
     }
-    var ids={};tasks.forEach(function(t){ids[t.id]=1;});
-    var doneTasks=state.tasks.filter(function(t){return ids[t.id];});
+    // 台账定时刷新可能先于最终回执返回。版本错开时只重新读取，不重放分发或沿用旧的填入结果。
+    if(tasksRevision!==receiptRevision)await poll();
+    if(left())return [];
+    var items=new Map((job.items||[]).map(function(it){return [it.id,it];}));
+    var doneTasks=tasks.map(function(t){return state.tasks.find(function(row){return row.id===t.id;});});
+    if(job.status!=='done'||job.id!==started.jobId||!receiptRevision||tasksRevision!==receiptRevision||
+       doneTasks.some(function(t){
+         var it=t&&items.get(t.id);
+         return !it||it.platform!==t.platform||it.outcome!==t.status||
+           (['filled','draft_saved'].includes(t.status)&&it.state!=='done');
+       })){
+      toast('推送回执与台账尚未对齐，请核对台账和平台页面，避免重复推送');
+      return [];
+    }
     var saved=doneTasks.filter(function(t){return t.status==='draft_saved';}).length;
     var filled=doneTasks.filter(function(t){return t.status==='filled';}).length;
-    if(showDetail)toast(tasks.length===1&&doneTasks.length===1&&verifiedWechatDraft(doneTasks[0])?'草稿保存成功，请手动发布':
+    if(showDetail&&pushModalDismissed)toast(tasks.length===1&&doneTasks.length===1&&verifiedWechatDraft(doneTasks[0])?'草稿保存成功，请手动发布':
       [saved?saved+' 个已存草稿':'',filled?filled+' 个仅填入':'',tasks.length>saved+filled?(tasks.length-saved-filled)+' 个待处理':''].filter(Boolean).join(' · '));
-    await poll();if(view!=='workbench')render();
     return doneTasks;
   }finally{
     isPushing=false;
-    paintConn();
-
+    if(!left()){
+      paintConn();
+      if(view==='dispatch'||view==='home')render();
+      poll();
+    }
   }
 }
+
 async function pushAll(){
   return pushKeys(selectedOrderedKeys(selected),true);
 }
@@ -5262,10 +5425,10 @@ $('mNext').onclick=async function(){
 
 /* ================= 启动 ================= */
 (async function init(){
-  var ps=await api('/api/platforms');PLATFORMS=(ps&&ps.platforms)||[];
+  var [ps,aip,st]=await Promise.all([api('/api/platforms'),api('/api/ai/presets'),api('/api/store')]);
+  PLATFORMS=(ps&&ps.platforms)||[];
   if($('siteCountBadge')&&PLATFORMS.length)$('siteCountBadge').textContent=PLATFORMS.length+' 站点';
-  var aip=await api('/api/ai/presets');if(aip&&aip.ok){AI_PROVIDERS=aip.providers||[];AI_MODES=aip.modes||[];}
-  var st=await api('/api/store');
+  if(aip&&aip.ok){AI_PROVIDERS=aip.providers||[];AI_MODES=aip.modes||[];}
   if(!st.ok||!st.revision||!st.store||!PLATFORMS.length){
     document.querySelector('.side').inert=true;
     $('content').innerHTML='<div class="panel"><h2>稿件库未载入</h2><p>为避免空数据覆盖，请检查连接后刷新页面。</p><button class="btn primary" onclick="location.reload()">重新加载</button></div>';
@@ -5282,7 +5445,9 @@ $('mNext').onclick=async function(){
   // 默认勾选已登录平台；如果一个都没登录，则默认勾选前 6 个常用平台
   var real=realAccounts();
   if(real.length){real.forEach(function(k){wbSelected[k]=true;});}
-  else{orderedPlatforms().slice(0,6).forEach(function(p){wbSelected[p.key]=true;});}
+  else if(!Object.values(accounts).some(function(a){return a?.unverified;})){
+    orderedPlatforms().slice(0,6).forEach(function(p){wbSelected[p.key]=true;});
+  }
   render();
   setInterval(pollOnTimer,6000);
 })();

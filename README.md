@@ -44,7 +44,7 @@ docker compose -f docker-compose.yml -f compose.ghcr.yaml pull gaoliu
 docker compose -f docker-compose.yml -f compose.ghcr.yaml up -d --no-build --pull never gaoliu
 ```
 
-首次安装再执行 `docker exec gaoliu node auth-cli.js init` 创建初始化码。若要指定版本，可在拉取和启动前执行 `export GAOLIU_TAG=2.7.2`，恢复使用 `latest` 时执行 `unset GAOLIU_TAG`。
+首次安装再执行 `docker exec gaoliu node auth-cli.js init` 创建初始化码。若要指定版本，可在拉取和启动前执行 `export GAOLIU_TAG=2.7.3`，恢复使用 `latest` 时执行 `unset GAOLIU_TAG`。
 
 ### 从源码首次安装
 
@@ -96,6 +96,10 @@ test "$(docker image inspect ghcr.io/hongjiahao371-pixel/gaoliu-workbench:latest
 | 已填入 | 内容已填到编辑页，仍需在平台内确认保存或发布。 |
 
 自检页面只用于模拟演练，不会参与真实分发、登录计数或存稿查重。仅填入任务尝试按本次编辑内容定位原页。提交了封面的稿件需要核实封面才能自动发布。
+
+批量推送和单站重试都可以查看当前步骤、配图进度、耗时和排队数。各平台依次使用同一个远程浏览器。点击「转到后台」后可以继续在工作台编辑，从底部状态栏返回进度。超过 30 秒没有新进度时会显示等待提示。网络中断后工作台会重新查询进度，不会重新提交稿件。账号没有通过本轮核对时，缓存的昵称只供参考，「仅选已登录」会排除该账号。
+
+批量存稿时，如果本站还在准备配图且后面有平台排队，可以「跳过本站」。已发出的图片请求会先结束，部分图片可能已进入平台素材库。开始写入编辑器后不能跳过。明确未写入的任务可以检查原因后「仅重试本站」，保存结果不明的任务请先在平台草稿箱按标题核对。
 
 分发台账支持按标题、平台和状态查找。若原页已关闭、换稿或服务已重启，稿流会尝试打开对应的草稿列表。百家号需在作品管理里选择「草稿」，公众号需先打开已登录的后台。请按标题和时间核对。同平台已有相同标题、正文和封面的存稿或待核对记录时，重推会要求再次确认。多窗口操作遇到台账更新时，先核对最新结果。
 

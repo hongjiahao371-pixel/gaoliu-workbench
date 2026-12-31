@@ -117,3 +117,41 @@ test('请求超时后释放定时轮询，下一轮能重新连接',async()=>{
   assert.equal(ui.conn.ok,true);
   assert.equal(timers.size,0);
 });
+
+const pushSource=html.slice(html.indexOf('async function pushKeys('),html.indexOf('async function pushAll('));
+test('台账先于推送回执刷新时仅重新查询，不沿用旧的成功状态或再次投递',async()=>{
+  for(const mode of ['已同步','回执不符','查询失败']){
+    const old={id:'t1',platform:'zhihu',status:'filled'};
+    const pending={...old,status:'pending'};
+    let starts=0,reads=0;
+    const job={id:'j',status:'running',items:[]};
+    const ui=vm.createContext({
+      state:{tasks:[old]},lastPushJob:null,tasksRevision:'v0',unsaved:false,isPushing:false,
+      exitingAccount:false,tabDraftKey:'u',view:'workbench',results:{zhihu:{}},conn:{},
+      $:()=>null,paintConn(){},toast(){},AbortController,
+      setTimeout(fn,ms){if(ms<2000)fn();},clearTimeout(){},
+      async submitTasks(){
+        starts++;
+        return {ok:true,jobId:'j',job,since:'v0',tasksRevision:'v1',changedTasks:[pending]};
+      },
+      async api(url){
+        assert.ok(url.endsWith('?jobId=j&since=v1'));
+        // 进度读取中途，另一条台账请求先返回。测试与末次回执不同的中间状态。
+        ui.tasksRevision='v2';
+        ui.state.tasks=[old];
+        const item={id:old.id,platform:'zhihu',outcome:'filled',state:mode==='回执不符'?'failed':'done'};
+        return {ok:true,job:{...job,status:'done',items:[item]},since:'v1',changedTasks:[old],tasksRevision:'v3'};
+      }
+    });
+    vm.runInContext(source+pushSource,ui);
+    ui.poll=async()=>{
+      reads++;
+      if(mode!=='查询失败'){ui.tasksRevision='v3';ui.state.tasks=[{...old,note:'新回执'}];}
+    };
+    const result=await ui.pushKeys([],false,old);
+    assert.equal(starts,1);
+    assert.equal(reads,2);
+    if(mode==='已同步')assert.equal(result[0]?.note,'新回执');
+    else assert.equal(result.length,0);
+  }
+});

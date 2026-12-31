@@ -40,9 +40,21 @@ if (!fs.existsSync(BACKUP_DIR)) fs.mkdirSync(BACKUP_DIR, { recursive: true });
 
 const { load, save: writeJson, invalid, checkCollections, mergeAi, publicStore, editableRevision, collectMedia, collections } = require('./storage');
 let tasksRevision = crypto.randomUUID();
-function save(file, value) {
+// 一次分发只会新增或替换台账头部的本批任务。仅保留最近一批的版本链，
+// 手动改标记、导入备份、下一次分发等操作会让旧链立即失效。
+let taskBatch = null;
+function save(file, value, changedTask) {
   writeJson(file, value);
-  if (file === F_STORE && (value === store || value.tasks !== store.tasks)) tasksRevision = crypto.randomUUID();
+  if (file === F_STORE && (value === store || value.tasks !== store.tasks)) {
+    tasksRevision = crypto.randomUUID();
+    if (changedTask && taskBatch?.tasks.includes(changedTask)) taskBatch.revisions.add(tasksRevision);
+    else taskBatch = null;
+  }
+}
+function ledgerUpdate(since) {
+  if (since && taskBatch?.revisions.has(since))
+    return { tasksRevision, since, changedTasks:since===tasksRevision ? [] : taskBatch.tasks };
+  return { tasksRevision, tasks:store.tasks };
 }
 
 const DEFAULT_SETTINGS = {
@@ -427,6 +439,27 @@ function publicAccounts() {
     return [key, { ...details, demo:!!(account.demo || String(url || '').includes('/__demo')) }];
   }));
 }
+// accounts 保留上次读到的昵称和统计。手动检测的状态和计数只来自这一轮正式页面。
+function accountCheckResponse({ checked = new Map(), openKeys = [], error }) {
+  const cached = publicAccounts(), states = {};
+  let loggedIn = 0, unverified = 0;
+  for (const {key} of PF.PLATFORMS) {
+    const opened = openKeys.includes(key), a = cached[key];
+    const previous = a && !a.demo && (a.account || a.loggedIn);
+    const status = checked.get(key) || (error || opened || previous ? 'unverified' : 'unopened');
+    if (status === 'logged_in') loggedIn++;
+    if (!checked.has(key) && (opened || previous)) unverified++;
+    states[key] = { status, opened, account:status === 'logged_in' ? a?.account || '已登录' : '' };
+  }
+  const summary = { accounts:cached, states, openKeys, lastSync, checked:checked.size, loggedIn, unverified };
+  if (!checked.size) {
+    const reason = error || (openKeys.length ? '未能读取平台登录状态，请稍后重试' : '请先在远程浏览器打开平台页面');
+    return { ...summary, ok:false, error:reason + '。本次未能核对账号' + (unverified ? '，已有信息仅供参考' : '') };
+  }
+  const message = '本次核对 ' + checked.size + ' 个平台，' + loggedIn + ' 个已登录' +
+    (unverified ? '，另有 ' + unverified + ' 个未能核对' : '');
+  return { ...summary, ok:true, message };
+}
 function mergedRule(key) {
   const p = PF.pBy(key); if (!p) return { editorTitle: [], editorBody: [], coverInput: [] };
   const c = rules[key] || {};
@@ -482,13 +515,20 @@ async function pageFor(key, preferEditor, forDraft = false) {
   return candidates[0];
 }
 
+// 只有这一轮读到的正式页面能确认当前登录。缓存昵称和统计仍留给数据页使用。
+let verifiedAccountKeys = new Set();
 async function syncAll() {
-  if (syncBusy || fillBusy) return;
+  const busy = { error:'正在处理稿件，请完成后重试' };
+  if (fillBusy) return busy;
+  if (syncBusy) return { error:'账号同步进行中，请稍后再看' };
   syncBusy = true;
   try {
     if (!(await cdp.reachable())) {
       // 系统繁忙时调试端口可能暂时无响应，避免再启动一个 Chromium 争用同一份用户目录。
-      if (fillBusy || (browserChild?.pid && browserChild.exitCode === null && !browserChild.signalCode)) return;
+      if (fillBusy) return busy;
+      verifiedAccountKeys.clear();
+      if (browserChild?.pid && browserChild.exitCode === null && !browserChild.signalCode)
+        return { error:'远程浏览器暂未响应，请稍后重试' };
       if (DOCKER_MODE && !browserRecovering && process.env.NO_BROWSER !== '1') {
         browserRecovering = true;
         try {
@@ -499,10 +539,16 @@ async function syncAll() {
           browserRecovering = false;
         }
       }
-      return;
+      return { error:'远程浏览器尚未连接，请稍后重试' };
     }
     let pages;
-    try { pages = await cdp.pages(); } catch (e) { lastError = e.message; return; }
+    try { pages = await cdp.pages(); } catch (e) {
+      verifiedAccountKeys.clear();
+      lastError = '未能读取远程浏览器标签页，请稍后重试';
+      return { error:lastError };
+    }
+    const openKeys = [...new Set(pages.map(pg => realPlatform(pg.url)?.key).filter(Boolean))];
+    const checked = new Map();
     if (expiredWechatSessions.size) {
       const open = new Set(pages.map(p => wechatTabContext(p)?.token));
       for (const token of expiredWechatSessions) if (!open.has(token)) expiredWechatSessions.delete(token);
@@ -510,13 +556,13 @@ async function syncAll() {
     // 同一平台可能同时开着首页（含账号名/近期作品）和编辑页，按平台汇总多标签页信息再更新
     const grouped = {};
     for (const page of pages) {
-      if (fillBusy) return;
+      if (fillBusy) return busy;
       const p = PF.matchPlatform(page.url);
       if (!p) continue;
       if ((page.url || '').indexOf('/__demo') < 0) opened[p.key] = 1;
       try {
         const data = await cdp.evaluate(page, PF.scrapeExpr(p), 9000);
-        if (!data) continue;
+        if (!data || (data.url && data.url !== page.url)) continue;
         const isDemo = (page.url || '').indexOf('/__demo') >= 0;
         if (!grouped[p.key] || (grouped[p.key].isDemo && !isDemo)) {
           grouped[p.key] = { p: p, isDemo: isDemo, items: [] };
@@ -524,13 +570,18 @@ async function syncAll() {
         if (isDemo === grouped[p.key].isDemo) grouped[p.key].items.push(data);
       } catch (e) { /* 单个页面失败不影响其它平台 */ }
     }
+    if (fillBusy) return busy;
+    let demoChanged = false;
     const keys = Object.keys(grouped);
     for (const key of keys) {
       const g = grouped[key], p = g.p, cached = accounts[key];
       if (key === 'wechat' && !g.isDemo) {
         for (const item of g.items) if (item.loginExpired) rememberWechatExpiry(item);
         g.items = g.items.filter(item => !expiredWechatPage(item));
-        if (!g.items.length) continue;
+        if (!g.items.length) {
+          if (accounts.wechat?.loginExpired) checked.set(key, 'not_logged_in');
+          continue;
+        }
       }
       const wasDemo = !!(cached?.demo || String(cached?.url || '').includes('/__demo'));
       // 模拟页不能替换正式账号，正式页面首次同步也不继承演示昵称、统计或作品。
@@ -538,6 +589,11 @@ async function syncAll() {
       const prev = cached && wasDemo === g.isDemo && !(key === 'wechat' && (cached.loginExpired || expiredWechatPage(cached))) ? cached : {};
       const anyLoggedIn = g.items.some(function (d) { return !!(d.account || d.loggedIn === true); });
       const allLooksLogin = g.items.every(function (d) { return !!d.looksLogin && !d.account && !d.loggedIn; });
+      // 空白页或加载中的页面既不能确认登录，也不能抹掉上次识别到的信息。
+      if (!g.isDemo) {
+        if (!anyLoggedIn && !allLooksLogin) continue;
+        checked.set(key, anyLoggedIn ? 'logged_in' : 'not_logged_in');
+      } else demoChanged = true;
       const bestAcc = (g.items.find(function (d) { return !!d.account; }) || {}).account || '';
       const pickBest = function (field) {
         const hit = g.items.find(function (d) { return d && d[field] !== undefined && d[field] !== null && String(d[field]).trim() !== ''; });
@@ -601,10 +657,13 @@ async function syncAll() {
         });
       }
     }
-    if (keys.length) { save(F_ACCOUNTS, accounts); save(F_OPENED, opened); lastSync = Date.now(); lastError = ''; }
+    verifiedAccountKeys = new Set([...checked].filter(([,state])=>state==='logged_in').map(([key])=>key));
+    if (checked.size || demoChanged) { save(F_ACCOUNTS, accounts); save(F_OPENED, opened); }
+    if (checked.size) { lastSync = Date.now(); lastError = ''; }
 
     // 有待填任务且当前没有正在进行的手动推送时，自动补填（防并发撞车）
     if (store.settings.autoFill && !fillBusy && store.tasks.some(t => t.status==='pending' && !t.note)) await fillPending(false);
+    return { checked, openKeys };
   } finally {
     syncBusy = false;
   }
@@ -817,7 +876,7 @@ async function ensureSmzdmEditorPage(page) {
 
 /* 把正文 HTML 中残留的外链 https:// 图片通过 SSRF 安全校验下载到本地 data/media/（自动去重），
    让剪贴板导入或手写 Markdown 外链图在推送知乎/微信/头条/百家号/值得买时都能自动转存平台官方图床。 */
-async function localizeHtmlExternalImages(html) {
+async function localizeHtmlExternalImages(html, onStep, cache = new Map(), skip) {
   if (!html || !/src="https?:\/\//i.test(html)) return html;
   const urls = [];
   const seen = {};
@@ -827,21 +886,38 @@ async function localizeHtmlExternalImages(html) {
     if (!seen[m[1]] && urls.length < 80) { seen[m[1]] = 1; urls.push(m[1]); }
   }
   if (!urls.length) return html;
-  let out = html;
-  for (const u of urls) {
-    try {
-      const med = await IMP.downloadMediaFromUrl(DATA, u.replace(/&amp;/gi, '&'));
-      out = out.split('src="' + u + '"').join('src="' + med.url + '"');
-    } catch (e) { /* 单张拉取失败保留原 URL，不阻断整体推送 */ }
+  // 各平台使用同一份已下载的外链图。缓存只在本批有效，失败继续保留原 URL。
+  let cursor=0, done=0;
+  const progress = () => onStep?.('正在准备外链配图 ' + done + '/' + urls.length + '…');
+  async function worker() {
+    while (!skip?.() && cursor < urls.length) {
+      const key=urls[cursor++].replace(/&amp;/gi, '&');
+      if (!cache.has(key)) {
+        const request = IMP.downloadMediaFromUrl(DATA,key).then(m=>m.url,()=>null);
+        cache.set(key,request);
+      }
+      const request=cache.get(key);
+      const local=await request;
+      if (local) cache.set(key,local);
+      else if (cache.get(key)===request) cache.delete(key);
+      done++;
+      progress();
+    }
   }
-  return out;
+  progress();
+  await Promise.all(Array.from({length:Math.min(3,urls.length)},worker));
+  return html.replace(re,(match,url)=>{
+    const local=cache.get(url.replace(/&amp;/gi,'&'));
+    return typeof local==='string' ? 'src="'+local+'"' : match;
+  });
 }
 
 /* 通用安全分片把单张图片（Base64）传入页面内存，彻底避免超大文章触发 Chromium CDP WebSocket 单帧超限断连 */
-async function pushBase64ToPageVar(page, varName, b64, chunkChars) {
+async function pushBase64ToPageVar(page, varName, b64, chunkChars, skip) {
   const step = chunkChars || 2400000; // ~2.4MB/帧，远低于 CDP WebSocket 帧上限
   await cdp.evaluate(page, 'window[' + JSON.stringify(varName) + ']=[];true', 8000);
   for (let off = 0; off < b64.length; off += step) {
+    if (skip?.()) return;
     const part = b64.slice(off, off + step);
     await cdp.evaluate(page, 'window[' + JSON.stringify(varName) + '].push(' + JSON.stringify(part) + ');true', 20000);
   }
@@ -872,7 +948,7 @@ function resolveImgSourceBuffer(src) {
 
 /* 全平台通用：通过 <=2.4MB 分片将本地图片逐张写入目标页内存池 window.__glMediaPool，
    使 fillExpr 本身始终保持轻巧（几十 KB），哪怕 50 张大图 / 200MB 也绝不触发 CDP 断连。 */
-async function stageLocalMediaInPage(page, html, onStep) {
+async function stageLocalMediaInPage(page, html, onStep, skip) {
   if (!html || html.indexOf('/api/') < 0) return { staged: 0, total: 0 };
   const srcList = [];
   const seen = {};
@@ -884,22 +960,31 @@ async function stageLocalMediaInPage(page, html, onStep) {
   if (!srcList.length) return { staged: 0, total: 0 };
   await cdp.evaluate(page, 'window.__glMediaPool=Object.create(null);true', 8000);
   let staged = 0;
-  for (let i = 0; i < srcList.length; i++) {
+  for (let i = 0; i < srcList.length && !skip?.(); i++) {
     const src = srcList[i];
-    if (typeof onStep === 'function') onStep('正在传输配图 ' + (i + 1) + '/' + srcList.length + '…');
+    if (typeof onStep === 'function') onStep('正在传输配图 ' + staged + '/' + srcList.length + '…');
     try {
       const info = resolveImgSourceBuffer(src);
-      if (!info.buf || !info.buf.length) continue;
+      if (!info.buf || !info.buf.length) throw new Error('本地图片缺失');
       const b64 = info.buf.toString('base64');
-      await pushBase64ToPageVar(page, '__glChunkTmp', b64);
-      await cdp.evaluate(page,
-        'window.__glMediaPool[' + JSON.stringify(src) + ']=' + JSON.stringify('data:' + info.mime + ';base64,') + '+(window.__glChunkTmp||[]).join("");delete window.__glChunkTmp;true',
-        15000);
+      const target = 'window.__glMediaPool['+JSON.stringify(src)+']=';
+      const prefix = 'data:' + info.mime + ';base64,';
+      if (b64.length <= 2400000) {
+        await cdp.evaluate(page,target+JSON.stringify(prefix+b64)+';true',20000);
+      } else {
+        await pushBase64ToPageVar(page, '__glChunkTmp', b64, undefined, skip);
+        if (skip?.()) break;
+        await cdp.evaluate(page,target+JSON.stringify(prefix)+'+window.__glChunkTmp.join("");delete window.__glChunkTmp;true',15000);
+      }
       staged++;
     } catch (e) {
-      console.log('[稿流] 分片传输单张配图跳过:', src, e.message);
+      // 少一张也不能写入，不再让其余图片逐一等待失效标签页超时。
+      const reason = /超时/.test(e.message) ? '远程浏览器响应超时' :
+        /缺失|ENOENT/.test(e.message) ? '本地图片缺失，请检查素材库' : '传输中断，请检查远程编辑页';
+      throw new Error('第 ' + (i+1) + '/' + srcList.length + ' 张配图' + reason);
     }
   }
+  onStep?.('已传输配图 ' + staged + '/' + srcList.length + ' 张');
   return { staged: staged, total: srcList.length };
 }
 
@@ -960,7 +1045,7 @@ async function uploadOneImageToWechatOnce(cred, buf, mime, filename) {
   throw err;
 }
 
-async function prepareWechatHtml(page, html, onStep) {
+async function prepareWechatHtml(page, html, onStep, skip) {
   const sources = new Set();
   for (const m of html.matchAll(/<img\b[^>]*?\ssrc="(data:image\/[^"]+|\/api\/(?:media|cover)\/[^"]+)"/gi)) sources.add(m[1]);
   const srcList = Array.from(sources);
@@ -974,12 +1059,13 @@ async function prepareWechatHtml(page, html, onStep) {
   async function upload(info) {
     // 同一批图片共享一次会话重读。参数被拒时不要让每张图都用旧会话连续重试。
     for (let attempt = 1; ; attempt++) {
+      if (skip?.()) throw new Error('已跳过本站');
       try {
         return await uploadOneImageToWechatOnce(cred, info.buf, info.mime, info.filename);
       } catch (e) {
         if (e.invalidArgs) {
           if (attempt > 1) { rejected++; throw e; }
-          if (!refresh) refresh = sleep(800).then(() => getWechatUploadCred(page));
+          if (!refresh) refresh = sleep(800).then(() => skip?.() ? null : getWechatUploadCred(page));
           try { cred = await refresh; } catch (err) { sessionError = err; throw err; }
         } else {
           if (attempt >= 3) throw e;
@@ -989,7 +1075,7 @@ async function prepareWechatHtml(page, html, onStep) {
     }
   }
   async function worker() {
-    while (!sessionError && cursor < srcList.length && !(rejected >= 3 && !urls.size)) {
+    while (!skip?.() && !sessionError && cursor < srcList.length && !(rejected >= 3 && !urls.size)) {
       const idx = cursor++, src = srcList[idx];
       try {
         const info = resolveImgSourceBuffer(src);
@@ -1063,9 +1149,10 @@ async function uploadOneImageToYidianOnce(cred, buf, mime, filename) {
   }
   throw new Error((j && (j.reason || j.message || j.state)) || ('HTTP ' + (r && r.status)));
 }
-async function uploadOneImageToYidian(cred, buf, mime, filename) {
+async function uploadOneImageToYidian(cred, buf, mime, filename, skip) {
   let lastErr = null;
   for (let attempt = 1; attempt <= 3; attempt++) {
+    if (skip?.()) throw new Error('已跳过本站');
     try {
       return await uploadOneImageToYidianOnce(cred, buf, mime, filename);
     } catch (e) {
@@ -1075,7 +1162,7 @@ async function uploadOneImageToYidian(cred, buf, mime, filename) {
   }
   throw lastErr || new Error('一点号图片上传失败');
 }
-async function prepareYidianHtml(page, html, onStep) {
+async function prepareYidianHtml(page, html, onStep, skip) {
   const srcList = [];
   const seen = {};
   const re = /src="(data:image\/[^"]+|\/api\/(?:media|cover)\/[^"]+)"/gi;
@@ -1092,13 +1179,13 @@ async function prepareYidianHtml(page, html, onStep) {
   const concurrency = Math.min(3, srcList.length);
 
   async function worker() {
-    while (cursor < srcList.length) {
+    while (!skip?.() && cursor < srcList.length) {
       const idx = cursor++;
       const src = srcList[idx];
       try {
         const info = resolveImgSourceBuffer(src);
         if (info.buf && info.buf.length) {
-          const ydUrl = await uploadOneImageToYidian(cred, info.buf, info.mime, info.filename);
+          const ydUrl = await uploadOneImageToYidian(cred, info.buf, info.mime, info.filename, skip);
           urlMap[src] = ydUrl;
           uploaded++;
         }
@@ -1143,9 +1230,12 @@ function inlineLocalMediaForPaste(html) {
   return { html: out, inlined: inlined };
 }
 
-/* 知乎官方图床自动直传：把富文本里的 data:image / 本地 /api/media 图片逐张传到知乎图床（内置 3 次重试），
-   替换成知乎官方认证图片 URL，彻底避免 Draft.js 把 data:image 渲染成 240x120 失败占位图。 */
-async function uploadOneImageToZhihuOnce(page, buf, mime) {
+/* 知乎图床直传。只有获得转码后的地址才算完成，命中平台缓存时跳过原图上传。 */
+async function uploadOneImageToZhihuOnce(page, buf, mime, report, stopped) {
+  function checkActive() {
+    if (stopped()) throw new Error('已停止准备配图');
+  }
+  report('申请上传凭证');
   const md5 = crypto.createHash('md5').update(buf).digest('hex');
   const meta = await cdp.evaluate(page, '(async function(){' +
     'var xsrf=(document.cookie.match(/_xsrf=([^;]+)/)||[])[1]||"";' +
@@ -1154,11 +1244,13 @@ async function uploadOneImageToZhihuOnce(page, buf, mime) {
     'body:JSON.stringify({image_hash:' + JSON.stringify(md5) + ',source:"article"})});' +
     'return await r.json();' +
     '})()', 15000);
+  checkActive();
   const uf = meta && meta.upload_file;
   const tk = meta && meta.upload_token;
   if (!uf || !uf.image_id) throw new Error('知乎未返回图片凭证' + (meta && meta.error && meta.error.message ? ('：' + meta.error.message) : ''));
 
   if (uf.state !== 1 && tk && tk.access_id && tk.access_key && uf.object_key) {
+    report('上传原图');
     const dateStr = new Date().toUTCString();
     const ossUa = 'aliyun-sdk-js/6.8.0 Chrome';
     const canonicalHeaders = 'x-oss-date:' + dateStr + '\nx-oss-security-token:' + tk.access_token + '\nx-oss-user-agent:' + ossUa + '\n';
@@ -1177,7 +1269,9 @@ async function uploadOneImageToZhihuOnce(page, buf, mime) {
       },
       body: buf, signal: AbortSignal.timeout(45000)
     });
+    checkActive();
     if (!putResp.ok) throw new Error('知乎 OSS 上传失败: HTTP ' + putResp.status);
+    report('确认上传结果');
     await cdp.evaluate(page, '(async function(){' +
       'var xsrf=(document.cookie.match(/_xsrf=([^;]+)/)||[])[1]||"";' +
       'await fetch("https://api.zhihu.com/images/' + uf.image_id + '/uploading_status",{' +
@@ -1186,32 +1280,42 @@ async function uploadOneImageToZhihuOnce(page, buf, mime) {
       'return true;})()', 10000);
   }
 
-  const finalSrc = await cdp.evaluate(page, '(async function(){' +
-    'for(var i=0;i<30;i++){' +
-    ' var r=await fetch("https://api.zhihu.com/images/' + uf.image_id + '",{credentials:"include"});' +
-    ' var j=await r.json();' +
-    ' if(j&&j.status==="success"&&(j.src||j.original_src))return j.src||j.original_src;' +
-    ' if(j&&j.status==="failed")return "";' +
-    ' await new Promise(function(res){setTimeout(res,600);});' +
-    '}' +
-    'return "";})()', 25000);
-  if (!finalSrc) throw new Error('知乎图床转码超时');
-  return finalSrc;
+  checkActive();
+  report('等待转码');
+  // 每次只查一次转码状态。用户跳过后，页面里不会留下自行轮询的脚本。
+  const deadline=Date.now()+25000;
+  for (let i=0;i<30;i++) {
+    checkActive();
+    const remaining=deadline-Date.now();
+    if (remaining<=0) break;
+    const src = await cdp.evaluate(page, '(async function(){' +
+      'var r=await fetch("https://api.zhihu.com/images/' + uf.image_id + '",{credentials:"include"});' +
+      'var j=await r.json();' +
+      'if(j&&j.status==="failed")return false;' +
+      'return j&&j.status==="success"&&(j.src||j.original_src)||"";})()',remaining);
+    checkActive();
+    if (src===false) throw new Error('知乎图床转码失败');
+    if (src) return src;
+    if (i<29) await sleep(600);
+  }
+  throw new Error('知乎图床转码超时');
 }
-async function uploadOneImageToZhihu(page, buf, mime) {
-  let lastErr = null;
-  for (let attempt = 1; attempt <= 3; attempt++) {
+async function uploadOneImageToZhihu(page, buf, mime, report, stopped) {
+  for (let attempt = 1; ; attempt++) {
     try {
-      return await uploadOneImageToZhihuOnce(page, buf, mime);
+      return await uploadOneImageToZhihuOnce(page, buf, mime, stage => {
+        report((attempt > 1 ? '重试 ' + (attempt-1) + '/2，' : '') + stage);
+      },stopped);
     } catch (e) {
-      lastErr = e;
-      if (attempt < 3) await sleep(700 * attempt);
+      if (attempt >= 3 || stopped()) throw e;
+      report('等待重试 ' + attempt + '/2');
+      await sleep(700 * attempt);
+      if (stopped()) throw e;
     }
   }
-  throw lastErr || new Error('知乎图片上传失败');
 }
 
-async function prepareZhihuHtml(page, html, onStep) {
+async function prepareZhihuHtml(page, html, onStep, skip) {
   const srcList = [];
   const seen = {};
   const re = /src="(data:image\/[^"]+|\/api\/(?:media|cover)\/[^"]+)"/gi;
@@ -1223,29 +1327,45 @@ async function prepareZhihuHtml(page, html, onStep) {
 
   // 所有配图齐全才能写入。限制并发，首个明确失败后不再发起剩余图片的请求，
   // 等已在途的上传结束再交还编辑锁，避免缺图写入或阻塞批次中后面的站点。
-  const urls = new Map(), errors = [];
-  let cursor = 0;
+  const urls = new Map(), uploads = new Map(), phases = new Map();
+  let cursor = 0, failure = null;
+  const stopped = () => !!failure || !!skip?.();
+  function progress() {
+    if (!onStep) return;
+    const status = failure ? '第 ' + failure.number + ' 张失败，已停止派发' :
+      Array.from(phases, ([n, phase]) => '第 ' + n + ' 张' + phase).join('，');
+    onStep('知乎配图 ' + urls.size + '/' + srcList.length + (status ? ' · ' + status : ''));
+  }
   async function worker() {
-    while (!errors.length && cursor < srcList.length) {
+    while (!stopped() && cursor < srcList.length) {
       const idx = cursor++, src = srcList[idx];
+      const report = stage => { phases.set(idx+1, stage); progress(); };
       try {
         const { buf, mime } = resolveImgSourceBuffer(src);
         if (!buf?.length) throw new Error('本地图片缺失，请检查素材库');
-        const uploaded = await uploadOneImageToZhihu(page, buf, mime);
+        // 同稿不同文件名也可能是相同图片。只在本次任务内共享进行中或已完成的上传。
+        const key = crypto.createHash('sha256').update(buf).digest('hex');
+        if (!uploads.has(key)) {
+          uploads.set(key, uploadOneImageToZhihu(page, buf, mime, report, stopped));
+        } else report('复用同图上传结果');
+        const uploaded = await uploads.get(key);
         if (!/^https?:\/\/[^\s"'<>]+$/i.test(uploaded)) throw new Error('知乎未返回有效图片地址');
         urls.set(src, uploaded);
-        if (onStep) onStep('已上传知乎配图 ' + urls.size + '/' + srcList.length + ' 张…');
       } catch (e) {
-        errors.push('第 ' + (idx + 1) + ' 张：' + e.message);
+        if (!failure) failure = { number:idx+1, message:e.message };
+      } finally {
+        phases.delete(idx+1);
+        progress();
       }
     }
   }
-  if (onStep) onStep('正在上传知乎配图 0/' + srcList.length + '…');
-  await Promise.all(Array.from({ length:Math.min(2,srcList.length) },worker));
+  progress();
+  await Promise.all(Array.from({ length:Math.min(3,srcList.length) },worker));
   const out = html.replace(re, (all, src) => {
     const url = urls.get(src);
     return url ? 'src="' + url + '" data-original="' + url + '"' : all;
   });
+  const errors = failure ? ['第 ' + failure.number + ' 张：' + failure.message] : [];
   return { html:out, uploaded:urls.size, total:srcList.length, errors };
 }
 
@@ -2680,16 +2800,21 @@ async function fillOne(task, opts) {
     firstCover = true;
     extraDetail.push('小黑盒使用正文首图作为封面，未设置独立封面');
   }
+  // 仅批量存稿准备配图时允许跳过。已发出的请求等它们结束，绝不提前释放编辑锁。
+  const control=opts.skipControl;
+  const skip=()=>!!control?.skipRequested;
+  if (control) control.canSkip=true;
   if (fillTask.rich && fillTask.bodyHtml && /src="https?:\/\//i.test(fillTask.bodyHtml)) {
     onStep('正在本地化正文外链配图…');
     try {
-      const locHtml = await localizeHtmlExternalImages(fillTask.bodyHtml);
+      const locHtml = await localizeHtmlExternalImages(fillTask.bodyHtml,onStep,opts.mediaCache,skip);
       if (locHtml !== fillTask.bodyHtml) fillTask = Object.assign({}, fillTask, { bodyHtml: locHtml });
     } catch (e) {}
   }
+  if (skip()) return {ok:false};
   if (task.platform === 'zhihu' && fillTask.rich && fillTask.bodyHtml && /src="(data:image\/|\/api\/(?:media|cover)\/)/i.test(fillTask.bodyHtml)) {
     try {
-      const zhRes = await prepareZhihuHtml(page, fillTask.bodyHtml, onStep);
+      const zhRes = await prepareZhihuHtml(page, fillTask.bodyHtml, onStep, skip);
       fillTask = Object.assign({}, fillTask, { bodyHtml: zhRes.html });
       if (zhRes.uploaded !== zhRes.total) throw new Error(zhRes.errors[0] || '部分图片未成功上传');
       if (zhRes.total) extraDetail.push('知乎配图：已上传 ' + zhRes.uploaded + '/' + zhRes.total + ' 张');
@@ -2698,7 +2823,8 @@ async function fillOne(task, opts) {
     }
   } else if (task.platform === 'wechat' && fillTask.rich && fillTask.bodyHtml && /src="(data:image\/|\/api\/(?:media|cover)\/)/i.test(fillTask.bodyHtml)) {
     try {
-      const wxRes = await prepareWechatHtml(page, fillTask.bodyHtml, onStep);
+      const wxRes = await prepareWechatHtml(page, fillTask.bodyHtml, onStep, skip);
+      if (skip()) return {ok:false};
       fillTask = Object.assign({}, fillTask, { bodyHtml: wxRes.html });
       wxOriginals = wxRes.ordered;
       if (wxRes.total && !wxRes.uploaded) {
@@ -2707,7 +2833,7 @@ async function fillOne(task, opts) {
       if (wxRes.total) extraDetail.push('微信配图：已上传官方图床 ' + wxRes.uploaded + '/' + wxRes.total + ' 张' + (wxRes.errors.length ? ('（部分改用粘贴，' + wxRes.errors[0] + '）') : ''));
       // 若有少量未上传成功的本地图，依然通过安全分片注入页内内存池兜底，绝不塞进超大单帧
       if (/src="\/api\/(?:media|cover)\//i.test(fillTask.bodyHtml)) {
-        const staged = await stageLocalMediaInPage(page, fillTask.bodyHtml, onStep);
+        const staged = await stageLocalMediaInPage(page, fillTask.bodyHtml, onStep, skip);
         if (staged.staged !== staged.total) throw new Error('本地图片缺失或传输中断，请检查素材库');
       }
     } catch (we) {
@@ -2715,7 +2841,7 @@ async function fillOne(task, opts) {
     }
   } else if (task.platform === 'yidian' && fillTask.rich && fillTask.bodyHtml && /src="(data:image\/|\/api\/(?:media|cover)\/)/i.test(fillTask.bodyHtml)) {
     try {
-      const ydRes = await prepareYidianHtml(page, fillTask.bodyHtml, onStep);
+      const ydRes = await prepareYidianHtml(page, fillTask.bodyHtml, onStep, skip);
       fillTask = Object.assign({}, fillTask, { bodyHtml: ydRes.html });
       if (ydRes.uploaded !== ydRes.total) throw new Error(ydRes.errors[0] || '部分图片未成功上传');
       if (ydRes.total) extraDetail.push('一点号配图：已上传 ' + ydRes.uploaded + '/' + ydRes.total + ' 张');
@@ -2725,13 +2851,15 @@ async function fillOne(task, opts) {
   } else if (fillTask.rich && fillTask.bodyHtml && /src="\/api\/(?:media|cover)\//i.test(fillTask.bodyHtml)) {
     let stg;
     try {
-      stg = await stageLocalMediaInPage(page, fillTask.bodyHtml, onStep);
+      stg = await stageLocalMediaInPage(page, fillTask.bodyHtml, onStep, skip);
       if (stg.staged !== stg.total) throw new Error('本地图片缺失或传输中断，请检查素材库');
     } catch (e) { return { ok:false, reason:'配图准备失败：' + e.message + '。未写入编辑器' }; }
     if (stg.staged > 0) {
       extraDetail.push('正文配图：已分片传入 ' + stg.staged + '/' + stg.total + ' 张（随富文本粘贴由平台自动转存）');
     }
   }
+  if (control) control.canSkip=false;
+  if (skip()) return {ok:false};
   const visualDraft = drafting && task.rich && ['toutiao','baijiahao','xiaoheihe'].includes(task.platform);
   if (visualDraft && /<pre\b/i.test(fillTask.bodyHtml)) {
     onStep('正在生成高清代码图，图片中的代码无法直接复制…');
@@ -2772,7 +2900,7 @@ async function fillOne(task, opts) {
       task.status = 'draft_unknown';
       task.note = WRITING_NOTE;
       task.updatedAt = Date.now();
-      save(F_STORE,store);
+      save(F_STORE,store,task);
     }
     for (const [key,ref] of draftTabs) if (ref.id === page.id) draftTabs.delete(key);
     const binding = {task,id:page.id};
@@ -2858,7 +2986,11 @@ async function fillOne(task, opts) {
     if (task.coverFile) task.coverVerified = !coverPending && typeof binding.verifyCover === 'function';
     if (filled > 0) return { ok:true,filled,detail:detail.join('；') };
     return { ok: false, reason: detail.join('；') || '没有找到可写入的输入框' };
-  } catch (e) { return { ok: false, reason: drafting ? '未能确认平台存稿，请核对原页面和草稿箱' : '页面脚本执行失败: ' + e.message }; }
+  } catch (e) {
+    if (!drafting) return { ok:false, reason:'页面脚本执行失败: ' + e.message };
+    const issue=/超时|timeout/i.test(e.message)?'远程浏览器响应超时':/关闭|断开|连接|切换/.test(e.message)?'远程编辑页连接中断':'编辑页未能返回有效结果';
+    return {ok:false,reason:issue+(task.status==='draft_unknown'?'，未能确认平台存稿，请核对原页面和草稿箱':'，未写入编辑器')};
+  }
   finally {
     if (session?.state === 'ready') {
       try { await cdp.evaluate(page,require('./drafts').draftExpr(task.platform,'dispose',session),3000); } catch (_) {}
@@ -2880,6 +3012,11 @@ async function attemptFill(task, opts) {
   let r;
   try { r = await fillOne(task, opts); }
   catch (err) { r = { ok:false, reason:'填入失败：' + err.message }; }
+  if (opts?.skipControl) {
+    opts.skipControl.canSkip=false;
+    if (opts.skipControl.skipRequested)
+      r={ok:false,skipped:true,reason:'已按要求跳过本站，未写入编辑器。部分配图可能已上传，可稍后单独重试。'};
+  }
   if (task.delivery === 'draft') {
     if (r.draftSaved === true) {
       task.status = 'draft_saved';
@@ -2900,7 +3037,7 @@ async function attemptFill(task, opts) {
     delete task.filledAt;
   }
   task.updatedAt = Date.now();
-  save(F_STORE, store);
+  save(F_STORE, store, task);
   const binding = draftTabs.get(task.id);
   if (binding?.task === task && task.delivery === 'draft') {
     binding.fingerprint = await findDraftTab(task).then(pg=>draftPageFingerprint(pg,task)).catch(()=>null);
@@ -2980,7 +3117,9 @@ function prepareIncoming(b) {
     conflict.duplicateDrafts=copies;
     throw conflict;
   }
+  const before = tasksRevision;
   commitStore({ ...store, tasks:tasks.concat(store.tasks.filter(t => t.id !== b.retryId)) });
+  taskBatch = {tasks, revisions:new Set([before,tasksRevision])};
   return tasks;
 }
 function createPushJob(tasks) {
@@ -2997,18 +3136,24 @@ function createPushJob(tasks) {
 async function runPush(tasks, autoOpen, job, actor) {
   return withEditorLock(async () => {
     const results = Object.create(null);
+    const mediaCache = new Map();
     try {
       for (const [index, t] of tasks.entries()) {
         const item = job?.items[index];
-        if (item) Object.assign(item, { state:'running', step:'准备推送…' });
-        const r = await attemptFill(t, { autoOpen, onStep:msg => { if (item) item.step = msg; } });
+        const startedAt = Date.now();
+        if (item) Object.assign(item, { state:'running', startedAt, stepAt:startedAt, step:'正在连接平台编辑页…' });
+        const skipControl=t.delivery==='draft' && index<tasks.length-1 ? item : null;
+        const r = await attemptFill(t, { autoOpen, mediaCache, skipControl, onStep:msg => {
+          if (item && !item.skipRequested && item.state==='running' && item.step!==msg) Object.assign(item,{step:msg,stepAt:Date.now()});
+        } });
         results[t.id] = r;
         if (actor) {
           const label=t.delivery==='draft' ? (r.draftSaved?'已存草稿':t.status==='draft_unknown'?'草稿待核对':'存稿未完成') : '填入编辑器';
           auth.audit(actor, PF.pBy(t.platform).name+' · '+label, !!r.ok);
         }
         if (item) {
-          Object.assign(item, { outcome:t.status, ok:r.ok, state:r.ok ? 'done' : 'failed', step:r.ok ? '已完成' : '未完成', detail:t.note });
+          Object.assign(item, { outcome:t.status, ok:r.ok, state:r.skipped?'skipped':r.ok?'done':'failed', finishedAt:Date.now(),
+            lastStep:item.step, step:r.ok ? '已完成' : '未完成', detail:t.note || r.reason || '' });
           job.done++;
           if (r.ok) job.okCount++;
         }
@@ -3020,7 +3165,7 @@ async function runPush(tasks, autoOpen, job, actor) {
         if (t.note === QUEUED_NOTE || t.note === WRITING_NOTE) t.note=restoredTasks([t])[0].note;
         if (item && ['running','queued'].includes(item.state)) {
           const queued=item.state==='queued';
-          Object.assign(item,{state:'failed',step:queued?'未执行':'已中断',outcome:t.status,
+          Object.assign(item,{state:'failed',lastStep:item.step,finishedAt:Date.now(),step:queued?'未执行':'已中断',outcome:t.status,
             detail:queued?'前一项处理中断，未执行。请先核对台账。':t.note});
         }
       }
@@ -3156,7 +3301,7 @@ const auditRoutes = new Map(Object.entries({
   '/api/task-focus':'定位平台草稿','/api/tasks/clear':'清空分发台账','/api/fill-pending':'重试填入',
   '/api/accounts/manual':'编辑平台账号信息','/api/rules':'保存平台校准','/api/rules/reset':'重置平台校准',
   '/api/rules/publish':'设置发布操作','/api/tasks':'提交推送请求','/api/tasks/start':'提交分发任务',
-  '/api/publish':'请求平台发布','/api/publish/batch':'请求批量发布'
+  '/api/tasks/skip':'跳过当前平台的配图准备','/api/publish':'请求平台发布','/api/publish/batch':'请求批量发布'
 }));
 function json(req, res, obj, code) {
   res.statusCode = code || 200;
@@ -3527,29 +3672,8 @@ const server = http.createServer(async function (req, res) {
       delete style.samplePlainText;
       return reply({ ok: true, style: style });
     }
-    if (p === '/api/accounts/check' && req.method === 'POST') {
-      await syncAll();
-      let openKeys = [];
-      if (await cdp.reachable()) {
-        try {
-          const pages = await cdp.pages();
-          openKeys = Array.from(new Set(pages.map(pg => realPlatform(pg.url)?.key).filter(Boolean)));
-        } catch (e) {}
-      }
-      const states = {};
-      PF.PLATFORMS.forEach(function (pl) {
-        const a = accounts[pl.key];
-        const isDemo = !!(a && (a.demo || /\/__demo/.test(String(a.url || ''))));
-        const isOpen = openKeys.indexOf(pl.key) >= 0;
-        if (a && !isDemo && (a.account || a.loggedIn === true)) {
-          states[pl.key] = { status: 'logged_in', account: a.account || '已登录', opened: isOpen };
-        } else if (isOpen) {
-          states[pl.key] = { status: 'not_logged_in', account: '', opened: true };
-        } else {
-          states[pl.key] = { status: 'unopened', account: '', opened: false };
-        }
-      });
-      return reply({ ok: true, accounts: publicAccounts(), states: states, openKeys: openKeys, lastSync: lastSync });
+    if ((p === '/api/accounts/check' && req.method === 'POST') || p === '/api/syncnow') {
+      return reply(accountCheckResponse(await syncAll()));
     }
 
     /* --- 元信息 --- */
@@ -3566,13 +3690,13 @@ const server = http.createServer(async function (req, res) {
       const bks = listBackups();
       const activeJob = Array.from(pushJobs.values()).find(job => job.status === 'running');
       return reply({
-        activeJob,
-        ok: true, service: true, version:'2.7.2', tasksRevision, busy:fillBusy, browser: alive, browserName: browserName, tabs: tabs,
+        activeJob, serverTime:Date.now(), incrementalTasks:true,
+        ok: true, service: true, version:'2.7.3', tasksRevision, busy:fillBusy, browser: alive, browserName: browserName, tabs: tabs,
         dockerMode: DOCKER_MODE, vncPort: VNC_PORT, authEnabled: auth.enabled,
         vncProtected: !!VNC_PORT && auth.enabled,
         backupCount: bks.length, lastBackupAt: bks.length ? bks[0].mtime : 0,
         platformTabs: Array.from(new Set(platformTabs)),
-        accounts: Object.keys(accounts).filter(function (k) { return accounts[k] && (accounts[k].account || accounts[k].loggedIn === true) && !accounts[k].demo && (accounts[k].url || '').indexOf('/__demo') < 0; }).length,
+        accounts: verifiedAccountKeys.size,
         pending: store.tasks.filter(function (t) { return t.status === 'pending'; }).length,
         draftSaved: store.tasks.filter(t => t.status === 'draft_saved').length,
         draftUnknown: store.tasks.filter(t => t.status === 'draft_unknown').length,
@@ -3580,7 +3704,7 @@ const server = http.createServer(async function (req, res) {
         lastSync: lastSync, lastError: lastError, cdpPort: CDP_PORT
       });
     }
-    if (p === '/api/accounts') return reply({ ok: true, accounts: publicAccounts(), lastSync: lastSync });
+    if (p === '/api/accounts') return reply({ ok:true, accounts:publicAccounts(), verifiedKeys:[...verifiedAccountKeys], lastSync });
 
     /* --- 业务数据：服务端持久化。tasks 是服务端单一权威，禁止前端整包覆盖，
        否则自动补填写入的状态会被前端旧快照冲掉 --- */
@@ -3603,7 +3727,7 @@ const server = http.createServer(async function (req, res) {
       checkRevision(b);
       return reply(restoreBackup(b, false, b));
     }
-    if (p === '/api/tasks' && req.method === 'GET') return reply({ ok: true, tasks: store.tasks, tasksRevision });
+    if (p === '/api/tasks' && req.method === 'GET') return reply({ok:true, ...ledgerUpdate(u.searchParams.get('since'))});
     if (p === '/api/task-focus' && req.method === 'POST') {
       const b = await body(req);
       const t = store.tasks.find(x=>x.id===b.id);
@@ -3689,12 +3813,23 @@ const server = http.createServer(async function (req, res) {
         job.finishedAt = Date.now();
         lastError = job.error;
       });
-      return reply({ ok:true, jobId:job.id, job });
+      return reply({ ok:true, jobId:job.id, job, serverTime:Date.now(),
+        ...(b.incrementalTasks && b.tasksRevision ? ledgerUpdate(b.tasksRevision) : {}) });
+    }
+    if (p === '/api/tasks/skip' && req.method === 'POST') {
+      const {jobId,id}=await body(req,4096);
+      const job=pushJobs.get(jobId);
+      const item=job?.items.find(it=>it.id===id);
+      if (job?.status!=='running'||item?.state!=='running'||!item.canSkip||item.skipRequested||item.delivery!=='draft')
+        throw invalid('当前步骤已变化，无法跳过。请查看最新进度。',409);
+      Object.assign(item,{skipRequested:true,canSkip:false,step:'正在等已发出的配图请求结束，随后跳过本站…',stepAt:Date.now()});
+      return reply({ok:true});
     }
     if (p === '/api/push-progress' && req.method === 'GET') {
       const job = pushJobs.get(u.searchParams.get('jobId'));
       if (!job) throw invalid('找不到推送任务进度', 404);
-      return reply({ ok:true, job, tasks:job.status !== 'running' ? store.tasks : undefined, tasksRevision });
+      return reply({ ok:true, job, serverTime:Date.now(),
+        ...(job.status==='running'||u.searchParams.get('summary')==='1' ? {tasksRevision} : ledgerUpdate(u.searchParams.get('since'))) });
     }
     if (p === '/api/fill-pending' && req.method === 'POST') {
       const b=await body(req);
@@ -3708,10 +3843,6 @@ const server = http.createServer(async function (req, res) {
       const exist = await cdp.findPage(function (x) { return (x.url || '').indexOf('127.0.0.1:' + PORT) >= 0; });
       if (exist) await cdp.activate(exist.id); else await cdp.openTab(url);
       return reply({ ok: true });
-    }
-    if (p === '/api/syncnow') {
-      await syncAll();
-      return reply({ ok: true, accounts: publicAccounts(), lastSync: lastSync });
     }
     /* 只清除自检创作页和演示账号，保留正式台账。 */
     if (p === '/api/demo/cleanup' && req.method === 'POST') {

@@ -61,7 +61,7 @@ async function start(t, { settings = {}, tasks = [] } = {}) {
       if (expr.startsWith('window.__glMediaPool') || expr.startsWith('window["__glChunkTmp"]')) {
         if (expr.startsWith('window.__glMediaPool[')) {
           record(page,'media');
-          editor.onMedia?.();
+          await editor.onMedia?.();
         }
         return true;
       }
@@ -77,6 +77,7 @@ async function start(t, { settings = {}, tasks = [] } = {}) {
         case 'readback': return editor.readbacks?.shift() || editor.readback;
         case 'save':
           if (editor.pause) await new Promise(resolve => { editor.resume = resolve; });
+          if (editor.saveTimeout) throw new Error('CDP 命令超时: Runtime.evaluate');
           if (editor.disconnect) throw new Error('模拟保存时断开');
           return editor.onSave?.() || editor.save;
         case 'check': return editor.onCheck?.() || editor.check;
@@ -775,4 +776,94 @@ test('知乎没有回执且原标签关闭时只去文章草稿列表，不写�
   assert.equal(actions().filter(x=>x==='fill').length,1);
   assert.equal(actions().filter(x=>x==='save').length,1);
   assert.equal(disk()[0].status,'draft_unknown');
+});
+
+test('推送只同步本批台账，手工修改或过期版本退回完整快照，旧客户端兼容',async t=>{
+  const history=Array.from({length:104},(_,i)=>({...sample('past'+i),status:'draft_saved',body:'文'.repeat(24000)}));
+  const {api,disk}=await start(t,{tasks:history});
+  const before=await api('status');
+  const first=await api('tasks/start',{tasks:[sample()],tasksRevision:before.tasksRevision,incrementalTasks:true});
+  assert.equal(first.since,before.tasksRevision);
+  assert.equal(first.tasks,undefined);
+  assert.deepEqual(first.changedTasks.map(t=>t.id),['a']);
+  const endpoint='push-progress?jobId='+first.jobId;
+  const delta=await api(endpoint+'&since='+first.tasksRevision);
+  assert.equal(delta.job.status,'done');
+  assert.ok(delta.job.items[0].finishedAt>=delta.job.items[0].startedAt);
+  assert.ok(delta.job.items[0].stepAt<=delta.job.items[0].finishedAt);
+  assert.ok(delta.job.items[0].lastStep);
+  assert.ok(delta.serverTime>=delta.job.finishedAt);
+  assert.ok(Buffer.byteLength(JSON.stringify(delta))<4000);
+  assert.deepEqual(delta.changedTasks.concat(history),disk());
+  const copy=await api('tasks?since='+before.tasksRevision);
+  assert.deepEqual(copy.changedTasks,delta.changedTasks);
+  assert.deepEqual((await api('tasks?since='+copy.tasksRevision)).changedTasks,[]);
+  assert.equal((await api(endpoint+'&summary=1')).tasks,undefined);
+  assert.deepEqual((await api(endpoint)).tasks,disk());
+  await api('task-status',{id:'past0',status:'done',tasksRevision:copy.tasksRevision});
+  const refresh=await api(endpoint+'&since='+copy.tasksRevision);
+  assert.equal(refresh.changedTasks,undefined);
+  assert.deepEqual(refresh.tasks,disk());
+});
+
+test('配图准备可跳过当前站，等待在途传输结束后继续，禁止错站、重复、迟到的操作',async t=>{
+  const {api,disk,editor,data,actions}=await start(t);
+  fs.mkdirSync(path.join(data,'media'),{recursive:true});
+  for(const n of [1,2])fs.writeFileSync(path.join(data,'media',n+'.jpg'),Buffer.from([255,216,255,217]));
+  const first={...sample(),bodyHtml:'<p>测试正文</p><img src="/api/media/1.jpg"><img src="/api/media/2.jpg">'};
+  editor.onMedia=()=>new Promise(resolve=>{editor.resume=resolve;});
+  const {jobId}=await api('tasks/start',{tasks:[first,sample('b','baijiahao')]});
+  const progress=async()=> (await api('push-progress?jobId='+jobId)).job;
+  const [current,next]=(await progress()).items;
+  assert.equal(current.canSkip,true);
+  assert.match(current.step,/传输配图 0\/2/);
+  assert.equal(next.state,'queued');
+  await api('tasks/skip',{jobId,id:'b'},409);
+  await api('tasks/skip',{jobId:'old',id:'a'},409);
+  await api('tasks/skip',{jobId,id:'a'});
+  await api('tasks/skip',{jobId,id:'a'},409);
+  assert.equal((await progress()).items[0].skipRequested,true);
+  assert.equal((await api('status')).busy,true);
+  assert.deepEqual(actions('baijiahao'),[]);
+  editor.resume();
+  const final=await progress();
+  assert.deepEqual(final.items.map(x=>x.state),['skipped','done']);
+  assert.equal(final.okCount,1);
+  assert.equal(actions('toutiao').filter(a=>a==='media').length,1);
+  assert.ok(!actions('toutiao').some(a=>['fill','save'].includes(a)));
+  assert.equal(actions('baijiahao').filter(a=>a==='save').length,1);
+  assert.deepEqual(disk().map(t=>t.status),['pending','draft_saved']);
+  assert.match(disk()[0].note,/已按要求跳过本站/);
+  await api('tasks/skip',{jobId,id:'a'},409);
+  await api('syncnow',{});
+  assert.equal(actions('toutiao').includes('fill'),false);
+});
+
+test('已写入后拒绝跳过，存稿超时保持未确认并保留最后进度，不再次点击',async t=>{
+  const {api,editor,actions,disk}=await start(t);
+  editor.pause=true;
+  const {jobId}=await api('tasks/start',{tasks:[sample(),sample('b','baijiahao')]});
+  await api('tasks/skip',{jobId,id:'a'},409);
+  editor.pause=false;editor.saveTimeout=true;editor.resume();
+  const {job}=await api('push-progress?jobId='+jobId);
+  assert.equal(job.items[0].outcome,'draft_unknown');
+  assert.match(job.items[0].detail,/远程浏览器响应超时.*核对/);
+  assert.match(job.items[0].lastStep,/保存状态/);
+  assert.equal(actions('toutiao').filter(a=>a==='save').length,1);
+  await api('tasks/start',{retryId:'a',tasksRevision:(await api('status')).tasksRevision},409);
+  assert.equal(disk()[0].status,'draft_unknown');
+});
+
+test('配图传输出现超时立即停止本站，标明序号并继续下一站',async t=>{
+  const {api,editor,data,actions}=await start(t);
+  fs.mkdirSync(path.join(data,'media'),{recursive:true});
+  for(const n of [1,2])fs.writeFileSync(path.join(data,'media',n+'.jpg'),Buffer.from([255,216,255,217]));
+  editor.onMedia=()=>{throw Error('CDP 命令超时: Runtime.evaluate');};
+  const first={...sample(),bodyHtml:'<img src="/api/media/1.jpg"><img src="/api/media/2.jpg">'};
+  const {jobId}=await api('tasks/start',{tasks:[first,sample('b','baijiahao')]});
+  const {job}=await api('push-progress?jobId='+jobId);
+  assert.deepEqual(job.items.map(x=>x.outcome),['pending','draft_saved']);
+  assert.match(job.items[0].detail,/第 1\/2 张配图.*超时.*未写入/);
+  assert.equal(actions('toutiao').filter(a=>a==='media').length,1);
+  assert.equal(actions('toutiao').includes('fill'),false);
 });
