@@ -294,6 +294,113 @@ test('微信草稿只认本次会话的图文编辑器，不能写入登录页�
   }
 });
 
+// 微信会保留带 token 的编辑页地址，仅将页面替换为超时提示。
+const expiredText = '登录超时， 请重新登录\n关于腾讯 服务协议 规则中心 开放社区 侵权投诉\n\nCopyright © 2012-2026 Tencent. All Rights Reserved.';
+function wechatTimeoutFixture(t, { fromHome = false, article = false } = {}) {
+  const initial = fromHome ? home(101) : { id:'old-editor', url:editor+'&isNew=1&type=77&createType=0&lang=zh_CN' };
+  const pages = [initial], opened = [];
+  const f = fixture(t, { pages, openTab(url) {
+    const next = { id:'new-'+opened.length, url };
+    opened.push(next);
+    pages.unshift(next);
+    return next.id;
+  }});
+  const client = vm.runInContext('cdp',f.context);
+  const evaluate = client.evaluate.bind(client);
+  client.reachable = async () => true;
+  const scrape = PF.scrapeExpr(PF.pBy('wechat'));
+  const title = { tagName:'INPUT', value:'登录超时， 请重新登录', getBoundingClientRect:rect, contains:el=>el===title };
+  const body = { tagName:'DIV', isContentEditable:true, innerText:expiredText, getBoundingClientRect:rect,
+    contains:el=>el===body, querySelectorAll:()=>[] };
+  const counts = { inspections:0, guards:0 };
+  client.evaluate = async (pg,expr) => {
+    if (expr.includes('function checkEmpty(')) counts.guards++;
+    if (expr.includes('function inspect(')) counts.inspections++;
+    else if (expr!==scrape) return evaluate(pg,expr);
+    const location = new URL(pg.url);
+    const isHome = location.pathname==='/cgi-bin/home';
+    const document = {
+      readyState:'complete', body:{innerText:isHome ? '公众号首页' : expiredText},
+      querySelectorAll(sel) {
+        if (isHome && sel==='.weui-desktop-account__nickname') return [{innerText:'示例号'+pg.id}];
+        if (!article) return [];
+        if (sel.includes('#title')) return [title];
+        if (sel==='[contenteditable="true"]') return [body];
+        return [];
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+    };
+    return vm.runInNewContext(expr,{document,location,URL});
+  };
+  const select = () => f.context.selectDraftEditor({...f.task,delivery:'draft'},initial,PF.pBy('wechat'),true,()=>{});
+  return {...f,initial,pages,opened,counts,select};
+}
+
+test('微信带会话参数的登录超时页在控件检查阶段即可识别，正常标题或正文中的相同文字不拦截',async t=>{
+  for (const article of [false,true]) {
+    const f = wechatTimeoutFixture(t,{article});
+    const state = await f.context.inspectWechatEditor(f.initial,PF.pBy('wechat'));
+    assert.equal(state.ready,article);
+    assert.equal(!!state.loginExpired,!article);
+  }
+});
+
+test('微信公众号已有页和新建页显示登录超时均立即停止，不重复开页、不上传或写入',async t=>{
+  for (const fromHome of [false,true]) {
+    const f = wechatTimeoutFixture(t,{fromHome});
+    await assert.rejects(f.select,/登录已超时.*未写入/);
+    assert.equal(f.opened.length,fromHome?1:0);
+    if (fromHome) assert.equal(new URL(f.opened[0].url).searchParams.get('token'),'101');
+    assert.equal(f.counts.inspections,1,'明确超时提示不应继续轮询编辑器');
+    assert.equal(f.counts.guards,0);
+    assert.deepEqual(f.calls,{session:0,upload:0,clear:0,fill:0});
+  }
+});
+
+test('微信公众号普通填入遇到登录超时也不上传图片或打开其他编辑页',async t=>{
+  const f = wechatTimeoutFixture(t);
+  const result = await f.fill();
+  assert.equal(result.ok,false);
+  assert.match(result.reason,/登录已超时/);
+  assert.equal(f.opened.length,0);
+  assert.equal(f.counts.inspections,1);
+  assert.deepEqual(f.calls,{session:0,upload:0,clear:0,fill:0});
+});
+
+test('微信公众号已确认登录超时的旧首页和编辑页不阻碍重新登录，但两个有效首页仍须停止',async t=>{
+  const f = wechatTimeoutFixture(t);
+  f.pages.push(home(101));
+  await assert.rejects(f.select,/登录已超时.*未写入/);
+  f.pages.push(home(202));
+  const pick = () => f.context.pageFor('wechat',true,true);
+  assert.equal((await pick()).id,'home202');
+  f.pages.push(home(303));
+  await assert.rejects(pick(),/多个.*会话/);
+  assert.equal(f.opened.length,0);
+  assert.deepEqual(f.calls,{session:0,upload:0,clear:0,fill:0});
+});
+
+test('微信账号同步时登录超时页优先于同会话的旧昵称，重新扫码后显示新会话',async t=>{
+  const f = wechatTimeoutFixture(t);
+  const sync = async () => {
+    await f.context.syncAll();
+    return f.context.publicAccounts().wechat;
+  };
+  f.pages.unshift(home(101));
+  const expired = await sync();
+  assert.equal(expired.loginExpired,true);
+  assert.equal(expired.loggedIn,false);
+  assert.equal(expired.account,'');
+  await assert.rejects(f.context.pageFor('wechat',true,true),/登录已超时/);
+  f.pages.push(home(202));
+  const fresh = await sync();
+  assert.equal(fresh.loggedIn,true);
+  assert.equal(!!fresh.loginExpired,false);
+  assert.equal(fresh.account,'示例号home202');
+  assert.equal((await f.context.pageFor('wechat',true,true)).id,'home202');
+  assert.equal(f.opened.length,0);
+});
+
 test('微信新草稿回执丢失，须草稿箱同编号同标题且正文复核通过，不重复保存',async t=>{
   const f=fixture(t);
   const page={id:'ours',url:'https://mp.weixin.qq.com/cgi-bin/appmsg?t=media/appmsg_edit&action=edit&type=77&appmsgid=725&token=101&lang=zh_CN'};

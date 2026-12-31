@@ -267,10 +267,20 @@ function matchPlatform(url) {
   return best;
 }
 
+// 过期页仍可能带完整的编辑地址和 token。只认微信整页错误，避免把稿件里的示例文字当作提示。
+function wechatLoginExpired() {
+  const url = new URL(location.href);
+  if (url.origin !== 'https://mp.weixin.qq.com' || !url.pathname.startsWith('/cgi-bin/')) return false;
+  const text = (document.body?.innerText || '').replace(/\s+/g, '');
+  if (text.length > 350 || !/^(?:微信公众平台)?登录(?:状态|态)?(?:已)?(?:超时|过期|失效)[,，。!！:：]*请重新登录/.test(text)) return false;
+  return !document.querySelector('.ProseMirror,#ueditor_0,[contenteditable=true],#title,textarea,input[placeholder*="标题"]');
+}
+
 /* 注入：抓取账号名、登录态、粉丝/关注、近期作品。抓不到就明确返回空，不编数据。 */
 function scrapeExpr(p) {
   return '(async function(){' +
     'var CFG=' + JSON.stringify({ key: p.key, accountName: p.accountName, works: p.works }) + ';' +
+    (p.key === 'wechat' ? 'if ((' + wechatLoginExpired.toString() + ')()) return {url:location.href,loginExpired:true,looksLogin:true,loggedIn:false};' : '') +
     'function t(e){return e?(e.innerText||e.textContent||e.value||"").trim().replace(/\\s+/g," "):"";}' +
     'function first(ss,root){for(var i=0;i<(ss||[]).length;i++){try{var e=(root||document).querySelector(ss[i]);if(e){var v=t(e)||e.getAttribute("alt")||e.getAttribute("title")||"";if(v)return {el:e,text:v};}}catch(x){}}return null;}' +
     'function all(ss){for(var i=0;i<(ss||[]).length;i++){try{var l=document.querySelectorAll(ss[i]);if(l&&l.length)return Array.prototype.slice.call(l);}catch(x){}}return [];}' +
@@ -1317,4 +1327,4 @@ function pageStateExpr(beforeUrl, baseline) {
     '})()';
 }
 
-module.exports = { PLATFORMS, pBy, matchPlatform, scrapeExpr, findEditors, editorIdentity, editorCheckExpr, fillExpr, readbackExpr, codeCardsExpr, pickStartExpr, PICK_READ, PICK_CANCEL, precheckExpr, clickExpr, PAGE_BASELINE_EXPR, pageStateExpr };
+module.exports = { PLATFORMS, pBy, matchPlatform, scrapeExpr, wechatLoginExpired, findEditors, editorIdentity, editorCheckExpr, fillExpr, readbackExpr, codeCardsExpr, pickStartExpr, PICK_READ, PICK_CANCEL, precheckExpr, clickExpr, PAGE_BASELINE_EXPR, pageStateExpr };

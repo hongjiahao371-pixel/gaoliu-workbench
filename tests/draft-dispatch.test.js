@@ -330,6 +330,41 @@ test('正式账号不继承演示昵称、作品及粉丝，后续自检也不�
   assert.deepEqual((await api('demo/cleanup',{})).accounts.toutiao,real);
 });
 
+test('微信超时页让同会话旧昵称失效，重新扫码后只同步新会话，不把旧统计带过去',async t=>{
+  const {api,pages,editor} = await start(t);
+  const home=token=>({id:'home'+token,url:'https://mp.weixin.qq.com/cgi-bin/home?token='+token});
+  const stale={id:'expired',url:'https://mp.weixin.qq.com/cgi-bin/appmsg?action=edit&token=101'};
+  pages.splice(0,pages.length,home(101));
+  const sync=async()=> (await api('syncnow',{})).accounts.wechat;
+  editor.scrape=page=>{
+    if(page===stale) return vm.runInNewContext(PF.scrapeExpr(PF.pBy('wechat')),{
+      document:{body:{innerText:'登录超时， 请重新登录\n关于腾讯 服务协议'},querySelector:()=>null},
+      location:new URL(page.url),URL
+    });
+    return {url:page.url,loggedIn:true,account:page.id==='home101'?'过期账号':'新账号',
+      followers:page.id==='home101'?'888':''};
+  };
+  assert.equal((await sync()).account,'过期账号');
+  pages.push(stale);
+  const expired=await sync();
+  assert.equal(expired.loginExpired,true);
+  assert.equal(expired.loggedIn,false);
+  assert.equal(expired.account,'');
+  assert.equal((await api('accounts/check',{})).states.wechat.status,'not_logged_in');
+  editor.newTab=url=>{assert.equal(url,'https://mp.weixin.qq.com/');return 'login';};
+  assert.equal((await api('open?platform=wechat')).opened,'https://mp.weixin.qq.com/');
+  pages.pop();
+  assert.equal((await sync()).loginExpired,true);
+  pages.push(home(202));
+  const current=await sync();
+  assert.equal(current.loggedIn,true);
+  assert.equal(current.account,'新账号');
+  assert.equal(current.followers,'');
+  assert.ok(!current.loginExpired && !current.url);
+  pages.unshift(stale);
+  assert.equal((await sync()).account,'新账号');
+});
+
 test('混合标签时正式稿件只使用平台页，自动打开后也拒绝导航到模拟页',async t=>{
   const {api,pages,base,editor,calls,actions}=await start(t);
   const demo={id:'demo',url:base+'/__demo?platform=toutiao'};

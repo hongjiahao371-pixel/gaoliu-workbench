@@ -1178,7 +1178,7 @@
         <span class="ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1Z"/></svg></span>
         账号与设置
       </div>
-      <div class="ver"><span>v2.7.1 · NAS 工作台</span></div>
+      <div class="ver"><span>v2.7.2 · NAS 工作台</span></div>
     </div>
   </aside>
   <div class="main">
@@ -2729,7 +2729,7 @@ function paintDraftInbox(){
 }
 function platformRow(p,opened){
   var a=accounts[p.key],logged=!!(a&&!isDemoAcc(a)&&(a.account||a.loggedIn));
-  var stText=logged?(a.account||'已登录'):opened.includes(p.key)?'待登录':'未登录';
+  var stText=logged?(a.account||'已登录'):a?.loginExpired?'登录超时，请扫码':opened.includes(p.key)?'待登录':'未登录';
   var fmt=p.format==='rich'?'富文本':p.format==='markdown'?'Markdown':'纯文本';
   var checked=!!wbSelected[p.key];
   return '<div class="scard '+(checked?'on':'')+'" draggable="true" data-wb-site="'+p.key+'" title="'+esc(p.name+' · '+fmt+(p.capabilityHint?' · '+p.capabilityHint:''))+'">'+
@@ -3356,7 +3356,7 @@ function viewHome(){
 
   var otherCards=otherList.map(function(p){
     var a=accounts[p.key],isDemo=isDemoAcc(a),open=opened.indexOf(p.key)>=0;
-    var stTxt=isDemo?'自检演示':open?'页面已打开 · 待登录':'未登录 · 点击接入';
+    var stTxt=isDemo?'自检演示':a?.loginExpired?'登录超时 · 请重新扫码':open?'页面已打开 · 待登录':'未登录 · 点击接入';
     return '<div class="ccard"><span class="picon" style="background:'+p.color+'">'+p.icon+'</span>'+
       '<div class="grow"><b>'+esc(p.name)+'</b><small>'+esc(stTxt)+(p.capabilityHint?(' · '+p.capabilityHint):'')+'</small></div>'+
       '<button class="btn sm" data-act="open" data-k="'+p.key+'">'+(open?'去登录':'接入')+' ↗</button></div>';

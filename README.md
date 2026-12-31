@@ -44,7 +44,7 @@ docker compose -f docker-compose.yml -f compose.ghcr.yaml pull gaoliu
 docker compose -f docker-compose.yml -f compose.ghcr.yaml up -d --no-build --pull never gaoliu
 ```
 
-首次安装再执行 `docker exec gaoliu node auth-cli.js init` 创建初始化码。若要指定版本，可在拉取和启动前执行 `export GAOLIU_TAG=2.7.1`，恢复使用 `latest` 时执行 `unset GAOLIU_TAG`。
+首次安装再执行 `docker exec gaoliu node auth-cli.js init` 创建初始化码。若要指定版本，可在拉取和启动前执行 `export GAOLIU_TAG=2.7.2`，恢复使用 `latest` 时执行 `unset GAOLIU_TAG`。
 
 ### 从源码首次安装
 

@@ -438,8 +438,33 @@ function mergedRule(key) {
 }
 function isEditorUrl(url) { return /write|publish|edit|create|upload|article|post|draft|builder|graphic/i.test(url || ''); }
 
+const WX_EXPIRED = '微信公众号登录已超时，未写入稿件。请在稿流远程浏览器重新扫码，进入公众号首页后，在台账中只重试公众号这一条。';
+// 旧首页和旧编辑器会长时间保留昵称与控件。仅排除微信明确判定过期的同一会话。
+const expiredWechatSessions = new Set();
+function expiredWechatPage(page) {
+  const token = wechatTabContext(page)?.token;
+  return !!token && expiredWechatSessions.has(token);
+}
+function rememberWechatExpiry(page) {
+  const token = wechatTabContext(page)?.token;
+  if (!token) return;
+  expiredWechatSessions.add(token);
+  const current = accounts.wechat;
+  const cachedToken = wechatTabContext(current)?.token;
+  if (cachedToken && cachedToken !== token && !expiredWechatSessions.has(cachedToken)) return;
+  accounts.wechat = {
+    platform:'wechat', platformName:PF.pBy('wechat').name, syncedAt:Date.now(), demo:false,
+    account:'', loggedIn:false, looksLogin:true, loginExpired:true, works:[], worksCount:0
+  };
+}
+
 async function pageFor(key, preferEditor, forDraft = false) {
-  const candidates = (await cdp.pages()).filter(p => realPlatform(p.url)?.key === key);
+  let candidates = (await cdp.pages()).filter(p => realPlatform(p.url)?.key === key);
+  if (key === 'wechat') {
+    const valid = candidates.filter(p => !expiredWechatPage(p));
+    if (forDraft && candidates.length && !valid.length) throw new Error(WX_EXPIRED);
+    candidates = valid;
+  }
   if (!candidates.length) return null;
   if (key === 'wechat' && forDraft) {
     // 登录后首页和上一次的图文页可能同时存在。只在同一后台会话内选择编辑器。
@@ -478,6 +503,10 @@ async function syncAll() {
     }
     let pages;
     try { pages = await cdp.pages(); } catch (e) { lastError = e.message; return; }
+    if (expiredWechatSessions.size) {
+      const open = new Set(pages.map(p => wechatTabContext(p)?.token));
+      for (const token of expiredWechatSessions) if (!open.has(token)) expiredWechatSessions.delete(token);
+    }
     // 同一平台可能同时开着首页（含账号名/近期作品）和编辑页，按平台汇总多标签页信息再更新
     const grouped = {};
     for (const page of pages) {
@@ -498,10 +527,15 @@ async function syncAll() {
     const keys = Object.keys(grouped);
     for (const key of keys) {
       const g = grouped[key], p = g.p, cached = accounts[key];
+      if (key === 'wechat' && !g.isDemo) {
+        for (const item of g.items) if (item.loginExpired) rememberWechatExpiry(item);
+        g.items = g.items.filter(item => !expiredWechatPage(item));
+        if (!g.items.length) continue;
+      }
       const wasDemo = !!(cached?.demo || String(cached?.url || '').includes('/__demo'));
       // 模拟页不能替换正式账号，正式页面首次同步也不继承演示昵称、统计或作品。
       if (g.isDemo && cached && !wasDemo) continue;
-      const prev = cached && wasDemo === g.isDemo ? cached : {};
+      const prev = cached && wasDemo === g.isDemo && !(key === 'wechat' && (cached.loginExpired || expiredWechatPage(cached))) ? cached : {};
       const anyLoggedIn = g.items.some(function (d) { return !!(d.account || d.loggedIn === true); });
       const allLooksLogin = g.items.every(function (d) { return !!d.looksLogin && !d.account && !d.loggedIn; });
       const bestAcc = (g.items.find(function (d) { return !!d.account; }) || {}).account || '';
@@ -592,10 +626,11 @@ function wechatTabContext(page) {
 
 // 在目标页内读取真实控件，独立核对标题、正文和配图。避免标题框被宽泛的正文选择器重复匹配。
 async function inspectWechatEditor(page, rule, readBack = false) {
-  function inspect(ctx, selectors, verify) {
+  function inspect(ctx, selectors, verify, loginExpired) {
     const url = new URL(location.href);
     if ((!verify && url.href !== ctx.href) || url.origin !== ctx.origin || (ctx.demo ? url.pathname !== '/__demo' || url.searchParams.get('platform') !== 'wechat'
       : url.searchParams.get('token') !== ctx.token)) return { ready: false };
+    if (!ctx.demo && loginExpired()) return { ready:false, loginExpired:true };
     function first(list) {
       for (const sel of list) {
         try {
@@ -631,7 +666,10 @@ async function inspectWechatEditor(page, rule, readBack = false) {
   const ctx = wechatTabContext(page);
   if (!ctx || !ctx.editor || (!ctx.demo && !ctx.token)) return { ready: false };
   const args = [{ ...ctx, href:new URL(page.url).href }, rule, readBack].map(x => JSON.stringify(x));
-  return cdp.evaluate(page, '(' + inspect.toString() + ')(' + args.join(',') + ')', 4000);
+  args.push(PF.wechatLoginExpired.toString());
+  const state = await cdp.evaluate(page, '(' + inspect.toString() + ')(' + args.join(',') + ')', 4000);
+  if (state?.loginExpired) rememberWechatExpiry(page);
+  return state;
 }
 
 async function ensureWechatEditorPage(page, rule) {
@@ -659,6 +697,7 @@ async function ensureWechatEditorPage(page, rule) {
     const current = wechatTabContext(target);
     if (current && current.editor && current.token === ctx.token && current.demo === ctx.demo) {
       const state = await inspectWechatEditor(target, rule).catch(() => null);
+      if (state?.loginExpired) throw new Error(WX_EXPIRED);
       if (state && state.ready) return target;
     }
     await sleep(500);
@@ -1927,7 +1966,7 @@ async function locatePlatformDraft(task) {
   };
   let list = listUrls[task.platform];
   if (task.platform === 'wechat') {
-    const tokens = new Set(pages.map(p=>wechatTabContext(p)?.token).filter(Boolean));
+    const tokens = new Set(pages.filter(p=>!expiredWechatPage(p)).map(p=>wechatTabContext(p)?.token).filter(Boolean));
     if (tokens.size !== 1) throw invalid('请先确认公众号登录账号，再到草稿箱按标题查找',409);
     list='https://mp.weixin.qq.com/cgi-bin/appmsg?begin=0&count=10&type=77&action=list_card&token='+[...tokens][0]+'&lang=zh_CN';
   }
@@ -2004,7 +2043,9 @@ async function selectDraftEditor(task, page, rule, allowOpen, onStep) {
     throw new Error('当前公众号页面没有后台登录会话，请在稿流远程浏览器确认已进入公众号后台首页。未写入稿件');
   const old = new URL(page.url);
   const newSmzdm = key === 'smzdm' && old.hostname !== '127.0.0.1';
-  const ready = !newSmzdm && (!wx || wx.demo || (wx.editor && (await inspectWechatEditor(page,rule))?.ready));
+  const initial = wx?.editor && !wx.demo ? await inspectWechatEditor(page,rule) : null;
+  if (initial?.loginExpired) throw new Error(WX_EXPIRED);
+  const ready = !newSmzdm && (!wx || wx.demo || initial?.ready);
   let state = ready ? await guard(page) : null;
   if (state?.empty) {
     // 已有标签也可能刚刚载入。先等自动恢复，再准备配图，实际写入前仍会复查。
@@ -2040,6 +2081,7 @@ async function selectDraftEditor(task, page, rule, allowOpen, onStep) {
           if (!current.editor) continue;
           const check = await inspectWechatEditor(candidate,rule).catch(() => null);
           if (!check) { browserSlow = true; continue; }
+          if (check.loginExpired) throw new Error(WX_EXPIRED);
           if (!check.ready) continue;
         }
         state = await guard(candidate);
@@ -2566,6 +2608,8 @@ async function fillOne(task, opts) {
   const onStep = typeof opts.onStep === 'function' ? opts.onStep : function () {};
   const allowAutoOpen = !protectExisting && (opts.autoOpen !== undefined ? !!opts.autoOpen : store.settings.autoOpenOnPush !== false);
   let page = await pageFor(task.platform, true, task.delivery === 'draft' || protectExisting);
+  if (!page && task.platform === 'wechat' && accounts.wechat?.loginExpired)
+    return { ok:false, reason:WX_EXPIRED };
   let autoOpenedNote = '';
   if (!page && allowAutoOpen) {
     const op = await ensurePlatformTabOpen(task.platform, onStep);
@@ -2703,6 +2747,7 @@ async function fillOne(task, opts) {
       return {ok:false,reason:'上传后未能切回本次草稿页，未写入'};
     if (task.platform === 'wechat') {
       const ready = await inspectWechatEditor(page, rule);
+      if (ready?.loginExpired) return { ok:false, reason:WX_EXPIRED };
       if (!ready || !ready.ready) return { ok: false, reason: '微信推送失败：编辑页已变更，未写入内容，请重新打开编辑页' };
     }
     const fields = await cdp.evaluate(page, PF.editorCheckExpr(fillTask, rule), 6000);
@@ -2757,6 +2802,7 @@ async function fillOne(task, opts) {
       let state;
       for (let i = 0; i < 21; i++) {
         state = await inspectWechatEditor(page, rule, true);
+        if (state?.loginExpired) return {ok:false,reason:'微信写入后登录已超时，请重新扫码后先核对草稿箱，避免重复推送'};
         if (!state || !state.ready || (state.images === expected.length && state.title === title && (state.hasText || !hasText))) break;
         if (i < 20) await sleep(400);
       }
@@ -3521,7 +3567,7 @@ const server = http.createServer(async function (req, res) {
       const activeJob = Array.from(pushJobs.values()).find(job => job.status === 'running');
       return reply({
         activeJob,
-        ok: true, service: true, version:'2.7.1', tasksRevision, busy:fillBusy, browser: alive, browserName: browserName, tabs: tabs,
+        ok: true, service: true, version:'2.7.2', tasksRevision, busy:fillBusy, browser: alive, browserName: browserName, tabs: tabs,
         dockerMode: DOCKER_MODE, vncPort: VNC_PORT, authEnabled: auth.enabled,
         vncProtected: !!VNC_PORT && auth.enabled,
         backupCount: bks.length, lastBackupAt: bks.length ? bks[0].mtime : 0,
@@ -3614,7 +3660,9 @@ const server = http.createServer(async function (req, res) {
         if (!(await cdp.reachable())) return reply({ ok: false, error: '浏览端窗口没启动' });
       }
       const demo = u.searchParams.get('demo') === '1';
-      const url = demo ? ('http://127.0.0.1:' + PORT + '/__demo?platform=' + key) : ((store.settings.urls && store.settings.urls[key]) || pl.url);
+      const relogin = key === 'wechat' && accounts.wechat?.loginExpired;
+      const url = demo ? ('http://127.0.0.1:' + PORT + '/__demo?platform=' + key)
+        : relogin ? pl.url : ((store.settings.urls && store.settings.urls[key]) || pl.url);
       if (!demo && realPlatform(url)?.key !== key) throw invalid('请在设置中核对该平台的创作页地址');
       const exist = demo ? await cdp.findPage(pg => pg.url === url) : await pageFor(key, true);
       if (exist && (demo || !String(exist.url).includes('/__demo'))) { await cdp.activate(exist.id); return reply({ ok: true, reused: true }); }
